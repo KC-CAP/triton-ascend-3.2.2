@@ -32,6 +32,9 @@
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/Pass/PassManager.h"
+#include "mlir/Pass/PassInstrumentation.h"
+#include "mlir/Support/FileUtilities.h"
+#include "llvm/Support/ToolOutputFile.h"
 #include "mlir/Support/WalkResult.h"
 #include "llvm/Support/Debug.h"
 #include <cstdint>
@@ -74,6 +77,25 @@ static std::optional<int64_t> getErrorCode(ModuleOp moduleOp) {
   return errCodeAttr ? std::optional<int64_t>(errCodeAttr.getInt())
                      : std::nullopt;
 }
+
+namespace {
+class CapturePlanComputeBlock : public PassInstrumentation {
+public:
+  explicit CapturePlanComputeBlock(std::string &snapshot)
+      : snapshot(snapshot) {}
+
+  void runAfterPass(Pass *pass, Operation *op) override {
+    if (pass->getArgument() != "plan-compute-block")
+      return;
+    llvm::raw_string_ostream out(snapshot);
+    op->print(out);
+    out << '\n';
+  }
+
+private:
+  std::string &snapshot;
+};
+} // namespace
 
 static inline void addPasses(OpPassManager &pm, bool outerMainLoop) {
   pm.addPass(createPreCheckAvailablePass());
@@ -144,13 +166,31 @@ void AddDynamicCVPipelinePass::runOnOperation() {
     }
 
     // Do not reuse pass instances or partially transformed IR on retry.
+    std::string planSnapshot;
     PassManager pm(&getContext(), moduleOp.getOperationName());
     addPasses(pm, enableOuterMainLoop);
+    if (!planComputeBlockDump.empty())
+      pm.addInstrumentation(
+          std::make_unique<CapturePlanComputeBlock>(planSnapshot));
 
     // run passes in separate pm, instead of the pipeline to suppress reproducer
     auto result = pm.run(moduleOp);
     auto errCode = getErrorCode(moduleOp);
     if (succeeded(result) && !errCode.has_value()) {
+      if (!planComputeBlockDump.empty()) {
+        if (planSnapshot.empty()) {
+          moduleOp.emitError("DynamicCV completed without a PlanComputeBlock snapshot");
+          return signalPassFailure();
+        }
+        std::string error;
+        auto output = mlir::openOutputFile(planComputeBlockDump, &error);
+        if (!output) {
+          moduleOp.emitError(error);
+          return signalPassFailure();
+        }
+        output->os() << planSnapshot;
+        output->keep();
+      }
       if (tuplePreloadFailed) {
         CVPipeline::setFallbackAttr(moduleOp,
                                     CVPipeline::ERRCODE_TUPLE_PRELOAD_FAILED);

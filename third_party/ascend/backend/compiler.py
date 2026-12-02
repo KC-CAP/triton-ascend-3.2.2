@@ -543,7 +543,7 @@ def tla_to_ttadapter(mod, metadata, opt):
     return text
 
 
-def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
+def ttir_to_linalg(mod, metadata, opt, *, named_ops=True, plan_compute_block_dump=""):
     # use triton_adapter to lower Triton-MLIR to linalg
     # Get Triton-MLIR as string
     ttir_code = _serialize_module(mod, opt)
@@ -616,7 +616,10 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
             # `ssbuffer.insertionOptimization` attribute (set here) at run time.
             # Keep the existing default-on buffer insertion behavior.
             ascend.passes.ttir.set_enable_buffer_insert_optimization(mod)
-            ascend.passes.ttir.add_dynamic_cv_pipeline(pm, compile_on_910_95)
+            if plan_compute_block_dump:
+                ascend.passes.ttir.add_dynamic_cv_pipeline(pm, compile_on_910_95, plan_compute_block_dump)
+            else:
+                ascend.passes.ttir.add_dynamic_cv_pipeline(pm, compile_on_910_95)
 
         if AscendBackend.instrumentation:
             if _is_a5_target_arch(getattr(metadata.get("target"), "arch", None)):

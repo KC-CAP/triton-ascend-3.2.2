@@ -50,6 +50,11 @@ struct AscendPerfModelPipelineOptions
       *this, "hardware-config",
       llvm::cl::desc("Path to hardware configuration JSON file"),
       llvm::cl::init("")};
+
+  PassOptions::Option<std::string> compileParams{
+      *this, "compile-params",
+      llvm::cl::desc("Compile-time parameters for pipeline cost modeling"),
+      llvm::cl::init("")};
 };
 
 //===----------------------------------------------------------------------===//
@@ -86,6 +91,7 @@ void registerAscendModelPipeline() {
           pipelineOpts.argBindingsStr = options.argBindings;
           pipelineOpts.loopTripCountsStr = options.loopTripCounts;
           pipelineOpts.hardwareConfigPath = options.hardwareConfig;
+          pipelineOpts.compileParamsStr = options.compileParams;
           pm.addPass(createPipelineAnalysisPass(pipelineOpts));
         }
 

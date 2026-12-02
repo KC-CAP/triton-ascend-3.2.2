@@ -11,6 +11,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cmath>
+#include <limits>
 #include <cstdlib>
 #include <mutex>
 
@@ -786,7 +787,22 @@ bool HardwareConfig::parseJSON(const llvm::json::Value &json,
     }
   }
 
+  auto readCostModelParams = [&](const llvm::json::Object *params) {
+    if (params)
+      for (const auto &entry : *params)
+        if (auto value = entry.second.getAsInteger())
+          costModelParams[entry.first.str()] = *value;
+  };
+  readCostModelParams(root->getObject("cost_model_params"));
   if (const auto *calibration = root->getObject("calibration")) {
+    readCostModelParams(calibration->getObject("tilemix_cost_model_params"));
+    readCostModelParams(calibration->getObject("cost_model_params"));
+    if (const auto *sync = calibration->getObject("sync_op_cycles")) {
+      for (const auto &entry : *sync)
+        if (auto value = entry.second.getAsInteger())
+          if (*value >= 0 && *value <= std::numeric_limits<int>::max())
+            syncOpCycles[entry.first.str()] = static_cast<int>(*value);
+    }
     if (const auto *vecOps =
             calibration->getObject("vector_op_cycles_per_vec_instruction")) {
       auto readInt = [&](llvm::StringRef key, llvm::StringRef opName) {
@@ -1077,6 +1093,18 @@ int HardwareConfig::getVectorWidthElements() const {
     return vec->widthElements;
   }
   return 128; // Default
+}
+
+int64_t HardwareConfig::getCostModelIntParam(llvm::StringRef name,
+                                            int64_t defaultValue) const {
+  auto it = costModelParams.find(name);
+  return it == costModelParams.end() ? defaultValue : it->second;
+}
+
+int HardwareConfig::getSyncOpCycles(llvm::StringRef name,
+                                   int defaultValue) const {
+  auto it = syncOpCycles.find(name);
+  return it == syncOpCycles.end() ? defaultValue : it->second;
 }
 
 int HardwareConfig::getVectorWidthBytes() const {

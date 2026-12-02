@@ -230,6 +230,8 @@ public:
   double getVectorTFLOPS() const; // Alias for getVectorTFlopsFP32
   int getVectorWidthElements() const;
   int getVectorWidthBytes() const;
+  int64_t getCostModelIntParam(llvm::StringRef name, int64_t defaultValue) const;
+  int getSyncOpCycles(llvm::StringRef name, int defaultValue) const;
   llvm::StringRef getVectorComputeSpace() const;
   int getVectorOpCyclesPerInstruction(llvm::StringRef opName) const;
 
@@ -351,6 +353,8 @@ private:
   llvm::StringMap<DataMover> dataMovers;
   llvm::StringMap<PipelinePath> pipelinePaths;
   llvm::StringMap<int> vectorOpCyclesPerInstruction;
+  llvm::StringMap<int64_t> costModelParams;
+  llvm::StringMap<int> syncOpCycles;
 
   // Parallelism info
   llvm::StringMap<bool> parallelismFlags;

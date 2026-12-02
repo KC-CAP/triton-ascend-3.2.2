@@ -58,7 +58,12 @@ def make_costmodel_cache_key(ttir: str, extra_args: Optional[List[str]]) -> str:
     if extra_args:
         h.update(" ".join(extra_args).encode("utf-8"))
     h.update(b"|")
-    h.update(b"inproc_costmodel_v2_loop_weighted")
+    h.update(b"inproc_costmodel_v3_compile_params")
+    for switch in ("ASCEND_COSTMODEL_TILE_MIX_MODEL", "ASCEND_COSTMODEL_WORKSPACE_MULTIBUFFER_MODEL",
+                   "ASCEND_COSTMODEL_DYNAMIC_CV_SEGMENT_DAG_MODEL"):
+        h.update(b"|")
+        value = os.getenv(switch)
+        h.update(b"-" if value is None else b"+" + value.encode("utf-8"))
     return h.hexdigest()
 
 
@@ -114,16 +119,16 @@ def _resolve_default_hardware_config() -> str:
     return ""
 
 
-def _build_costmodel_extra_args(arg_bindings: str, hardware_config: str = ""):
-    base = "-ascend-perf-model"
-    resolved_hardware_config = hardware_config or _resolve_default_hardware_config()
-    # NOTE: Current inproc parser in installed runtime consumes only one payload
-    # token after `-ascend-perf-model`. Frontend only forwards arg-bindings now.
+def _build_costmodel_extra_args(arg_bindings: str, hardware_config: str = "", compile_params: str = ""):
+    options = []
     if arg_bindings:
-        return [base, f"arg-bindings={arg_bindings}"]
-    if resolved_hardware_config:
-        return [base, f"hardware-config={resolved_hardware_config}"]
-    return [base]
+        options.append(f"arg-bindings={arg_bindings}")
+    hardware_config = hardware_config or ("" if arg_bindings else _resolve_default_hardware_config())
+    if hardware_config:
+        options.append(f"hardware-config={hardware_config}")
+    if compile_params:
+        options.append(f"compile-params={compile_params}")
+    return ["-ascend-perf-model", " ".join(options)] if options else ["-ascend-perf-model"]
 
 
 def _normalize_costmodel_item(item):
@@ -140,12 +145,13 @@ def _normalize_costmodel_item(item):
 
     arg_bindings = item.get("arg_bindings", "")
     hardware_config = item.get("hardware_config", "")
-    return config, None, (config, ttir, arg_bindings, hardware_config)
+    compile_params = item.get("compile_params", "")
+    return config, None, (config, ttir, arg_bindings, hardware_config, compile_params)
 
 
 def _eval_one_costmodel_item(item):
-    config, ttir, arg_bindings, hardware_config = item
-    extra_args = _build_costmodel_extra_args(arg_bindings, hardware_config)
+    config, ttir, arg_bindings, hardware_config, compile_params = item
+    extra_args = _build_costmodel_extra_args(arg_bindings, hardware_config, compile_params)
     cache_key = make_costmodel_cache_key(ttir, extra_args)
     cached = load_costmodel_latency(cache_key)
     if cached is not None:
@@ -166,6 +172,9 @@ def costmodel_bench(config_ttir_item):
             - ``ttir`` (str): TTIR text for costmodel evaluation.
             - ``arg_bindings`` (str, optional): Runtime bindings string passed
               to costmodel (for example ``"arg3=98432,pid_x=0"``).
+            - ``hardware_config`` (str, optional): Target hardware JSON path.
+            - ``compile_params`` (str, optional): Comma-separated scheduling options,
+              for example ``"set_workspace_multibuffer=2,multibuffer=true"``.
 
     Returns:
         tuple: ``(config, latency_us)``. ``latency_us`` is ``float("inf")``

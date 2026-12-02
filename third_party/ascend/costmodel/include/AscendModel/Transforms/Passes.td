@@ -122,6 +122,8 @@ def PipelineAnalysisPass : Pass<"analyze-pipeline", "ModuleOp"> {
 
     Multiple options (use space, not comma, to separate):
       inproc-costmodel --analyze-pipeline="hardware-config=config.json arg-bindings=pid_x=0" input.mlir
+
+    Pass compiler scheduling options as comma-separated compile-params.
   }];
 
   let options = [
@@ -133,7 +135,10 @@ def PipelineAnalysisPass : Pass<"analyze-pipeline", "ModuleOp"> {
            "Direct loop trip count overrides in order (e.g., '4,6588')">,
     Option<"hardwareConfigPath", "hardware-config", "std::string",
            /*default=*/"\"\"",
-           "Path to hardware configuration JSON file">
+           "Path to hardware configuration JSON file">,
+    Option<"compileParamsStr", "compile-params", "std::string",
+           /*default=*/"\"\"",
+           "Compile-time tile mix, workspace multibuffer and Dynamic CV options">
   ];
 }
 
