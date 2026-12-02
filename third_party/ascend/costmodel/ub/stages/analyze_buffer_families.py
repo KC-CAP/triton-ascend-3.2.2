@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass, replace
 from typing import Iterable, Optional, Sequence
 
 from .build_ir_graph import (
@@ -15,6 +16,7 @@ from .build_ir_graph import (
     _first_ssa_operand,
     _resolve_gm_load_hint,
     _static_memref_shape_and_dtype,
+    _strip_strings,
     _trace_memref_view,
     _trace_to_alloc,
     _value_lifetime,
@@ -29,10 +31,43 @@ from ..model_types import (
     DynamicCVAnalysis,
     IRGraph,
     LifeInterval,
+    Operation,
     RawLoadPath,
     RawStorePath,
     UnsupportedModelError,
 )
+
+
+@dataclass(frozen=True)
+class _PackedLoadScope:
+    start: int
+    end: int
+    core_type: str
+    block_id: int
+
+
+def _packed_load_scopes(lines: Sequence[str]) -> dict[int, _PackedLoadScope]:
+    """Index the body lines of a compiler-annotated packed GM load scope."""
+    depth = 0
+    open_scopes: list[tuple[int, int]] = []
+    scopes: dict[int, _PackedLoadScope] = {}
+    for line_number, line in enumerate(lines, 1):
+        cleaned = _strip_strings(line)
+        delta = cleaned.count("{") - cleaned.count("}")
+        depth += delta
+        if delta > 0 and re.match(r"\s*(?:%[^\s=]+\s*=\s*)?scope\.scope\b", cleaned):
+            open_scopes.append((depth, line_number))
+        while open_scopes and depth < open_scopes[-1][0]:
+            _, start = open_scopes.pop()
+            if not re.search(r"\bssbuffer\.load\s*[,}]", cleaned):
+                continue
+            core = CORE_TYPE_RE.search(line)
+            block = BLOCK_ID_RE.search(line)
+            if core and core.group(1) in {"CUBE", "VECTOR"} and block:
+                scope = _PackedLoadScope(start, line_number, core.group(1), int(block.group(1)))
+                for body_line in range(start + 1, line_number):
+                    scopes.setdefault(body_line, scope)
+    return scopes
 
 
 def _make_contribution(
@@ -82,6 +117,23 @@ def _extract_boundary_paths(parsed: IRGraph) -> tuple[list[RawStorePath], list[R
     stores: list[RawStorePath] = []
     loads: list[RawLoadPath] = []
     blockers: list[str] = []
+    scopes = _packed_load_scopes(parsed.lines)
+    global_defs = parsed.definitions
+    # MLIR permits sibling scopes to print identical local SSA names.
+    # Keep each packed load's definitions and evidence within its body.
+    local_defs: dict[_PackedLoadScope, dict[str, Operation]] = {}
+    ambiguous_scopes: set[_PackedLoadScope] = set()
+    if scopes:
+        global_defs = {}
+        for op in parsed.operations:
+            scope = scopes.get(op.line_number)
+            definitions = global_defs if scope is None else local_defs.setdefault(scope, {})
+            if scope is not None and op.result in definitions:
+                ambiguous_scopes.add(scope)
+            definitions[op.result] = op
+            for index in range(op.result_count):
+                definitions[f"{op.result}#{index}"] = op
+        parsed = replace(parsed, definitions=global_defs)
 
     for line_number, line, loop_kinds in parsed.materialize_lines:
         match = re.search(
@@ -126,17 +178,24 @@ def _extract_boundary_paths(parsed: IRGraph) -> tuple[list[RawStorePath], list[R
             continue
         source, destination = operands[:2]
 
-        output_view = _trace_memref_view(destination, parsed, parsed.output_arguments)
+        scope = scopes.get(line_number)
+        if scope in ambiguous_scopes:
+            blockers.append(f"ambiguous local SSA names in packed load at line {scope.start}")
+            continue
+        lookup = parsed
+        if scope is not None:
+            lookup = replace(parsed, definitions={**global_defs, **local_defs.get(scope, {})})
+        output_view = _trace_memref_view(destination, lookup, parsed.output_arguments)
         if output_view is not None:
             blockers.append(
                 f"memref.copy GM output path at line {line_number} is outside the materialize-store profile")
             continue
 
-        allocation_trace = _trace_to_alloc(destination, parsed)
+        allocation_trace = _trace_to_alloc(destination, lookup)
         if allocation_trace is None:
             continue
         allocation, allocation_provenance = allocation_trace
-        source_view = _trace_memref_view(source, parsed, parsed.input_arguments)
+        source_view = _trace_memref_view(source, lookup, parsed.input_arguments)
         if source_view is None:
             continue
         input_argument, _view_name, _view_shape, _view_dtype, _core, _block, source_provenance = source_view
@@ -145,18 +204,28 @@ def _extract_boundary_paths(parsed: IRGraph) -> tuple[list[RawStorePath], list[R
         except UnsupportedModelError as error:
             blockers.append(str(error))
             continue
+        core_type = allocation.core_type or ""
+        block_id = allocation.block_id
+        origin = allocation.result
+        if scope is not None and scopes.get(allocation.line_number) == scope:
+            core_type = core_type or scope.core_type
+            block_id = scope.block_id if block_id is None else block_id
+            origin = f"{origin}@{allocation.line_number}"
+            uses = tuple(use for use in parsed.uses.get(allocation.result, ()) if scopes.get(use) == scope)
+            lookup = replace(lookup, uses={allocation.result: uses})
+            allocation_provenance = (*allocation_provenance, f"packed_load_scope@{scope.start}")
         loads.append(
             RawLoadPath(
                 input_argument=input_argument,
-                allocation=allocation.result,
+                allocation=origin,
                 logical_shape=shape,
                 dtype=dtype,
-                core_type=allocation.core_type or "",
-                block_id=allocation.block_id,
+                core_type=core_type,
+                block_id=block_id,
                 line_number=line_number,
                 loop_kinds=loop_kinds,
-                lifetime=_value_lifetime(allocation.result, allocation.line_number, parsed),
-                hint_count=_resolve_gm_load_hint(allocation.result, parsed),
+                lifetime=_value_lifetime(allocation.result, allocation.line_number, lookup),
+                hint_count=_resolve_gm_load_hint(allocation.result, lookup),
                 provenance=(*source_provenance, f"memref.copy@{line_number}", *allocation_provenance),
             ))
 
