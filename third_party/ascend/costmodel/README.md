@@ -32,3 +32,5 @@ python -m third_party.ascend.unittest.costmodel_ut.smoke_fused_attention \
 The command compiles the tutorial to TTIR and TTAdapter, captures the PlanComputeBlock snapshot and writes `model-results.json` with the 12-point UB delta matrix and TTIR timing estimates. An NPU device is optional for these stages. The default timing profile is the main repository's built-in 910B profile. Pass `--hardware-config` to select another profile and treat the timings as estimates under that profile.
 
 See the [UB package](ub/README.md) for direct use with existing PlanComputeBlock IR.
+
+The [NPU validation handoff](NPU_VALIDATION_HANDOFF.md) describes the high-priority case suites, the comparison rules, and the `npu_compare` runner and adapter contract.
