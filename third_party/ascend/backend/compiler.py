@@ -2009,6 +2009,11 @@ class AscendBackend(BaseBackend):
                                       "Please ensure the target backend is set to 'npu'.")
         return options
 
+    def prune_configs_by_costmodel(self, fn, configs, named_args, runtime_kwargs, policy):
+        from .runtime.costmodel_runtime import prune_configs_by_costmodel
+
+        return prune_configs_by_costmodel(self, fn, configs, named_args, runtime_kwargs, policy)
+
     def pack_metadata(self, metadata):
         # collect necessary metadata to launch kernels
         # TORCHINDUCTOR_UNIQUE_KERNEL_NAMES=1 could set unique name.

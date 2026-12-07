@@ -5,6 +5,8 @@ import time
 import inspect
 import hashlib
 import json
+import math
+from collections.abc import Mapping
 from functools import cached_property
 from typing import Dict, Tuple, List, Optional
 
@@ -79,10 +81,26 @@ class Autotuner(KernelInterface):
         self.perf_model = None
         self.configs_top_k = 1.0
         self.early_config_prune = None
+        self.costmodel_options = None
+        self._costmodel_fallback_configs = []
         if prune_configs_by:
             self.perf_model = prune_configs_by.get("perf_model", self.perf_model)
             self.configs_top_k = prune_configs_by.get("top_k", self.configs_top_k)
             self.early_config_prune = prune_configs_by.get("early_config_prune", self.early_config_prune)
+            policy = prune_configs_by.get("costmodel")
+            if policy is not None and policy is not False:
+                if self.perf_model is not None:
+                    raise ValueError("costmodel and perf_model are mutually exclusive")
+                if policy is True:
+                    policy = {}
+                if not isinstance(policy, Mapping):
+                    raise TypeError("prune_configs_by['costmodel'] must be True or a mapping")
+                if set(policy) - {"top_k", "hardware_config"}:
+                    raise ValueError("costmodel options are top_k and hardware_config")
+                top_k = policy.get("top_k", 0.25)
+                if not ((type(top_k) is int and top_k > 0) or (type(top_k) is float and 0 < top_k <= 1)):
+                    raise ValueError("costmodel top_k must be a positive integer or a ratio in (0, 1]")
+                self.costmodel_options = {**policy, "top_k": top_k}
 
         self.fn = fn
         self.base_fn = fn
@@ -187,6 +205,8 @@ class Autotuner(KernelInterface):
             str(sorted(env_vars.items())),
             str(tuning_key),
         ] + [str(c) for c in configs]
+        if self._costmodel_fallback_configs:
+            cache_key.extend(["costmodel-fallback", *(str(c) for c in self._costmodel_fallback_configs)])
         cache_key = hashlib.sha256("-".join(cache_key).encode("utf-8")).hexdigest()
         cache = get_cache_manager(cache_key)
         file_name = f"{fn.__name__[:150]}.autotune.json"
@@ -226,7 +246,10 @@ class Autotuner(KernelInterface):
 
                 def benchmark():
                     bench_start = time.time()
-                    timings = {config: self._bench(*args, config=config, **kwargs) for config in pruned_configs}
+                    timings = self._benchmark_with_costmodel_fallback(
+                        pruned_configs, lambda candidates: {
+                            config: self._bench(*args, config=config, **kwargs) for config in candidates
+                        })
                     bench_end = time.time()
                     self.bench_time = bench_end - bench_start
                     self.cache[key] = builtins.min(timings, key=timings.get)
@@ -258,6 +281,7 @@ class Autotuner(KernelInterface):
         return ret
 
     def prune_configs(self, kwargs: Dict) -> List[Config]:
+        self._costmodel_fallback_configs = []
         pruned_configs = self.configs
         if self.early_config_prune:
             pruned_configs = self.early_config_prune(self.configs, self.nargs, **kwargs)
@@ -282,7 +306,43 @@ class Autotuner(KernelInterface):
                     for config in pruned_configs
                 }
                 pruned_configs = sorted(est_timing.keys(), key=lambda x: est_timing[x])[:top_k]
+        if self.costmodel_options is not None and len(pruned_configs) > 1 and not self.user_defined_pre_hook:
+            from triton.compiler.compiler import make_backend
+            import warnings
+
+            try:
+                backend = make_backend(driver.active.get_current_target())
+                if prune := getattr(backend, "prune_configs_by_costmodel", None):
+                    pruned_configs, self._costmodel_fallback_configs = prune(
+                        self.fn, pruned_configs, self.nargs, kwargs, self.costmodel_options)
+            except Exception as error:
+                warnings.warn(f"Costmodel pruning failed: {error}. Benchmarking all remaining configurations.",
+                              RuntimeWarning, stacklevel=2)
         return pruned_configs
+
+    def _benchmark_with_costmodel_fallback(self, primary, benchmark):
+        fallback = self._costmodel_fallback_configs
+        if not fallback:
+            return benchmark(primary)
+
+        def finite_timings(timings):
+            valid = {}
+            for config, timing in timings.items():
+                value = (timing[0] if timing else None) if isinstance(timing, (tuple, list)) else timing
+                if isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
+                    valid[config] = timing
+            return valid
+
+        try:
+            timings = finite_timings(benchmark(primary))
+        except RuntimeError:
+            timings = {}
+        if timings:
+            return timings
+        timings = finite_timings(benchmark(fallback))
+        if not timings:
+            raise AutotunerError("No finite benchmark results from costmodel candidates or fallback configurations")
+        return timings
 
     def warmup(self, *args, **kwargs):
         self.nargs = dict(zip(self.arg_names, args))

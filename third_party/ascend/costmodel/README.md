@@ -20,6 +20,45 @@ config, latency_us = costmodel_bench({
 
 The pipeline uses vTriton's [TileMix](https://github.com/tilesim/vTriton/pull/44), [workspace multibuffer](https://github.com/tilesim/vTriton/pull/46) and [DynamicCV](https://github.com/tilesim/vTriton/pull/54) adjustments when eligible. To enable DynamicCV segment scheduling, set `ASCEND_COSTMODEL_DYNAMIC_CV_SEGMENT_DAG_MODEL=1` and pass `enable_dynamic_cv_pipeline=true,compile_on_910_95=true,intra_cache_num=3,inter_cache_num=1,load_cache_num=1`. For model selection and skip diagnostics use `run_costmodel` with a `compile-params=...` option.
 
+## Autotune with the TTIR model
+
+Add the opt-in policy to an existing autotuned kernel. The example retains at
+least 25% of the candidates that pass early pruning.
+
+```python
+from triton.backends.ascend.testing import do_bench_npu
+
+@triton.autotune(
+    configs=configs,
+    key=["n_elements"],
+    prune_configs_by={"costmodel": {"top_k": 0.25}},
+    do_bench=lambda fn, quantiles: do_bench_npu(fn),
+)
+@triton.jit
+def kernel(...):
+    ...
+```
+
+On an autotune cache miss TA uses the launch binder to build optimized TTIR and
+binds runtime scalars and grid dimensions. The scoring request includes the
+candidate's TileMix, workspace and DynamicCV settings. Candidates with equivalent
+model inputs stay together, so this can retain more than the nominal budget.
+An integer `top_k` sets a candidate count. The existing `early_config_prune`
+can be used with this policy. The existing `perf_model` is an alternative scorer.
+
+The runtime selects a shipped profile for recognised 910B and A5/David targets,
+or uses `hardware_config` in the policy. A5 starts with the David V100 profile
+as in [TA #1357](https://github.com/triton-lang/triton-ascend/pull/1357). Use a
+profile calibrated for the target when validating ranking accuracy. Scoring
+failures leave candidates available for benchmarking. If the primary shortlist
+produces no usable measurement, the tuner retries the remaining candidates.
+The final config is selected by the active benchmarker.
+
+For a full-search comparison run the same workload without the costmodel
+policy in a separate process with an isolated compilation cache. Include TTIR
+generation, model scoring and fallback in the tuning wall time. For UB-budgeted
+validation use the handoff runner below.
+
 ## Host-only fused-attention smoke test
 
 From the repository root, use Python from the matching Triton-Ascend build:
