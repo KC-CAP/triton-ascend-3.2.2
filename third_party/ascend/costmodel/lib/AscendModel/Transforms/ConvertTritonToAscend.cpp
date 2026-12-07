@@ -85,6 +85,16 @@ static Value tracePointerSource(Value ptr) {
   return current;
 }
 
+/// Record run-local identities for the transfer pairs used by TTIR scheduling.
+static void markBufferFamily(Operation *op, Value identity,
+                             PatternRewriter &rewriter) {
+  if (!identity)
+    return;
+  auto id = reinterpret_cast<uintptr_t>(identity.getAsOpaquePointer());
+  op->setAttr("ascend.buffer_family_id",
+              rewriter.getI64IntegerAttr(static_cast<int64_t>(id)));
+}
+
 /// Create a placeholder tensor source for ascend load ops.
 /// Triton pointer types (tensor<N x !tt.ptr<f32>>) are not valid
 /// AscendModel tensor inputs, so we create a tensor.empty with the
@@ -191,9 +201,10 @@ struct ConvertTritonDot : public RewritePattern {
       int64_t bytes = getByteSize(tensorType);
 
       // Vector store (write from vector core to HBM via MTE3)
-      rewriter.create<VectorStoreOp>(
+      auto vectorStore = rewriter.create<VectorStoreOp>(
           loc, operand, bytes, rewriter.getStringAttr("ub"),
           rewriter.getStringAttr("hbm"), nullptr, nullptr);
+      markBufferFamily(vectorStore.getOperation(), operand, rewriter);
 
       // Cube load (read into cube core L1 via MTE2)
       Value placeholder = createPlaceholderSource(tensorType, loc, rewriter);
@@ -201,6 +212,7 @@ struct ConvertTritonDot : public RewritePattern {
           loc, tensorType, placeholder ? placeholder : operand, bytes,
           rewriter.getStringAttr("hbm"), rewriter.getStringAttr("l1"), nullptr,
           nullptr);
+      markBufferFamily(cubeLoad.getOperation(), operand, rewriter);
 
       return cubeLoad.getResult();
     };
@@ -237,9 +249,10 @@ struct ConvertTritonDot : public RewritePattern {
 
     // Output: cube_store (write from cube L0C to HBM via FixPipe)
     int64_t resultBytes = getByteSize(resultType);
-    rewriter.create<CubeStoreOp>(
+    auto cubeStore = rewriter.create<CubeStoreOp>(
         loc, matmul.getResult(), resultBytes, rewriter.getStringAttr("l0c"),
         rewriter.getStringAttr("hbm"), nullptr, nullptr);
+    markBufferFamily(cubeStore.getOperation(), matmul.getResult(), rewriter);
 
     // Check if result is used by vector operations (or loop yield)
     // If so, insert vector_load to bring data into vector core
@@ -261,6 +274,7 @@ struct ConvertTritonDot : public RewritePattern {
           loc, resultType, placeholder ? placeholder : matmul.getResult(),
           resultBytes, rewriter.getStringAttr("hbm"),
           rewriter.getStringAttr("ub"), nullptr, nullptr);
+      markBufferFamily(vecLoad.getOperation(), matmul.getResult(), rewriter);
       rewriter.replaceOp(op, vecLoad.getResult());
     } else {
       rewriter.replaceOp(op, matmul.getResult());
@@ -303,16 +317,19 @@ struct ConvertTritonLoad : public RewritePattern {
 
     // Check if this load is marked as used by dot (from analysis phase)
     bool usedByDot = op->hasAttr("ascend.used_by_dot");
+    Value pointerIdentity = op->getOperand(0);
 
     if (usedByDot) {
       auto cubeLoad = rewriter.create<CubeLoadOp>(
           loc, resultType, source, bytes, rewriter.getStringAttr("hbm"),
           rewriter.getStringAttr("l1"), nullptr, nullptr);
+      markBufferFamily(cubeLoad.getOperation(), pointerIdentity, rewriter);
       rewriter.replaceOp(op, cubeLoad.getResult());
     } else {
       auto vecLoad = rewriter.create<VectorLoadOp>(
           loc, resultType, source, bytes, rewriter.getStringAttr("hbm"),
           rewriter.getStringAttr("ub"), nullptr, nullptr);
+      markBufferFamily(vecLoad.getOperation(), pointerIdentity, rewriter);
       rewriter.replaceOp(op, vecLoad.getResult());
     }
     return success();
@@ -370,9 +387,10 @@ struct ConvertTritonStore : public RewritePattern {
     Value data = op->getOperand(1);
     int64_t bytes = getByteSize(data.getType());
 
-    rewriter.create<VectorStoreOp>(
+    auto vectorStore = rewriter.create<VectorStoreOp>(
         op->getLoc(), data, bytes, rewriter.getStringAttr("ub"),
         rewriter.getStringAttr("hbm"), nullptr, nullptr);
+    markBufferFamily(vectorStore.getOperation(), op->getOperand(0), rewriter);
     rewriter.eraseOp(op);
     return success();
   }

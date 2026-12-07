@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
 import warnings
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from triton.runtime.cache import get_cache_manager
@@ -51,14 +54,21 @@ def run_costmodel(ttir_or_path, extra_args=None, dump_ir_on_error=False):
         return None
 
 
-def make_costmodel_cache_key(ttir: str, extra_args: Optional[List[str]]) -> str:
+def make_costmodel_cache_key(ttir: str, extra_args: Optional[List[str]], hardware_config: str = "") -> str:
     h = hashlib.sha256()
     h.update(ttir.encode("utf-8"))
     h.update(b"|")
     if extra_args:
         h.update(" ".join(extra_args).encode("utf-8"))
     h.update(b"|")
-    h.update(b"inproc_costmodel_v2_loop_weighted")
+    h.update(b"inproc_costmodel_v4_profile_contents")
+    if hardware_config and os.path.isfile(hardware_config):
+        h.update(hashlib.sha256(Path(hardware_config).read_bytes()).digest())
+    for switch in ("ASCEND_COSTMODEL_TILE_MIX_MODEL", "ASCEND_COSTMODEL_WORKSPACE_MULTIBUFFER_MODEL",
+                   "ASCEND_COSTMODEL_DYNAMIC_CV_SEGMENT_DAG_MODEL"):
+        h.update(b"|")
+        value = os.getenv(switch)
+        h.update(b"-" if value is None else b"+" + value.encode("utf-8"))
     return h.hexdigest()
 
 
@@ -114,16 +124,16 @@ def _resolve_default_hardware_config() -> str:
     return ""
 
 
-def _build_costmodel_extra_args(arg_bindings: str, hardware_config: str = ""):
-    base = "-ascend-perf-model"
-    resolved_hardware_config = hardware_config or _resolve_default_hardware_config()
-    # NOTE: Current inproc parser in installed runtime consumes only one payload
-    # token after `-ascend-perf-model`. Frontend only forwards arg-bindings now.
+def _build_costmodel_extra_args(arg_bindings: str, hardware_config: str = "", compile_params: str = ""):
+    options = []
     if arg_bindings:
-        return [base, f"arg-bindings={arg_bindings}"]
-    if resolved_hardware_config:
-        return [base, f"hardware-config={resolved_hardware_config}"]
-    return [base]
+        options.append(f"arg-bindings={arg_bindings}")
+    hardware_config = hardware_config or ("" if arg_bindings else _resolve_default_hardware_config())
+    if hardware_config:
+        options.append(f"hardware-config={hardware_config}")
+    if compile_params:
+        options.append(f"compile-params={compile_params}")
+    return ["-ascend-perf-model", " ".join(options)] if options else ["-ascend-perf-model"]
 
 
 def _normalize_costmodel_item(item):
@@ -140,20 +150,22 @@ def _normalize_costmodel_item(item):
 
     arg_bindings = item.get("arg_bindings", "")
     hardware_config = item.get("hardware_config", "")
-    return config, None, (config, ttir, arg_bindings, hardware_config)
+    compile_params = item.get("compile_params", "")
+    return config, None, (config, ttir, arg_bindings, hardware_config, compile_params)
 
 
 def _eval_one_costmodel_item(item):
-    config, ttir, arg_bindings, hardware_config = item
-    extra_args = _build_costmodel_extra_args(arg_bindings, hardware_config)
-    cache_key = make_costmodel_cache_key(ttir, extra_args)
+    config, ttir, arg_bindings, hardware_config, compile_params = item
+    extra_args = _build_costmodel_extra_args(arg_bindings, hardware_config, compile_params)
+    cache_key = make_costmodel_cache_key(ttir, extra_args, hardware_config)
     cached = load_costmodel_latency(cache_key)
     if cached is not None:
         return config, cached
 
     output = run_costmodel(ttir_or_path=ttir, extra_args=extra_args)
     latency = float("inf") if output is None else parse_latency(output)
-    store_costmodel_latency(cache_key, latency)
+    if math.isfinite(latency) and latency > 0:
+        store_costmodel_latency(cache_key, latency)
     return config, latency
 
 
@@ -166,6 +178,9 @@ def costmodel_bench(config_ttir_item):
             - ``ttir`` (str): TTIR text for costmodel evaluation.
             - ``arg_bindings`` (str, optional): Runtime bindings string passed
               to costmodel (for example ``"arg3=98432,pid_x=0"``).
+            - ``hardware_config`` (str, optional): Target hardware JSON path.
+            - ``compile_params`` (str, optional): Comma-separated scheduling options,
+              for example ``"set_workspace_multibuffer=2,multibuffer=true"``.
 
     Returns:
         tuple: ``(config, latency_us)``. ``latency_us`` is ``float("inf")``
@@ -184,3 +199,146 @@ def costmodel_bench(config_ttir_item):
         if isinstance(config_ttir_item, dict) and config_ttir_item.get("config") is not None:
             return config_ttir_item["config"], float("inf")
         return None, float("inf")
+
+
+def resolve_autotune_hardware_config(target_arch, override=""):
+    if override:
+        candidates = [Path(override).expanduser()]
+    else:
+        arch = re.sub(r"[^a-z0-9]", "", str(target_arch).lower())
+        if arch.startswith(("ascend910b", "ascend91093")):
+            filename = "ascend_910b.json"
+        elif arch.startswith(("ascend91095", "ascend950", "davidv100", "david100", "dv100")):
+            filename = "ascend_davidv100.json"
+        else:
+            raise ValueError(f"no Ascend cost model profile for target {target_arch!r}")
+        runtime_dir = Path(__file__).resolve().parent
+        candidates = [
+            root / "costmodel" / "configs" / filename
+            for root in (runtime_dir.parent, runtime_dir.parent.parent)
+        ]
+    for path in candidates:
+        if path.is_file():
+            if not isinstance(json.loads(path.read_bytes()), dict):
+                raise ValueError(f"hardware profile must be a JSON object: {path}")
+            return str(path.resolve())
+    raise FileNotFoundError(f"Ascend cost model profile not found: {candidates[0]}")
+
+
+def costmodel_compile_params(options):
+    # num_stages supplies a local-buffer default. An explicit multibuffer
+    # value must win when both are present in the compiler options.
+    names = (
+        "enable_dynamic_cv_pipeline", "compile_on_910_95",
+        "buf_slot_num_of_veccore", "buf_slot_num_of_crosscore", "buf_slot_num_of_gm",
+        "enable_buffer_insert_optimization", "enable_ub_refine_opt", "enable_cube_block_merge",
+        "set_workspace_multibuffer", "num_stages", "multibuffer",
+        "limit_auto_multi_buffer_only_for_local_buffer",
+        "limit_auto_multi_buffer_of_local_buffer", "limit_auto_multi_buffer_buffer",
+        "tile_mix_cube_loop", "tile_mix_vector_loop",
+    )
+    params = {name: getattr(options, name, None) for name in names}
+    if mode := getattr(options, "multibuffer_mode", None):
+        gm_buffers = dict(mode).get("gm", 1)
+        if gm_buffers > 1:
+            params["set_workspace_multibuffer"] = gm_buffers
+        params["limit_auto_multi_buffer_only_for_local_buffer"] = gm_buffers <= 1
+    return ",".join(f"{key}={str(value).lower() if isinstance(value, bool) else value}"
+                    for key, value in params.items() if value is not None)
+
+
+def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardware_config):
+    """Run the real launch binder and frontend stages through optimized TTIR."""
+    from triton import knobs
+    from triton._C.libtriton import ir
+    from triton.runtime.autotuner import Heuristics
+    from triton.runtime.driver import driver
+    from triton.runtime.jit import JITFunction
+
+    kwargs = dict(runtime_kwargs)
+    if kwargs.keys() & config.kwargs.keys():
+        raise ValueError("launch and configuration both supply a tunable argument")
+    kwargs.update(config.all_kwargs())
+    kwargs.update(getattr(config, "ubtune_cfg", {}) or {})
+    while isinstance(fn, Heuristics):
+        for name, heuristic in fn.values.items():
+            kwargs[name] = heuristic({**named_args, **kwargs})
+        fn = fn.fn
+    if not isinstance(fn, JITFunction) or config.pre_hook or fn.pre_run_hooks:
+        raise ValueError("launch specialization may change outside the JIT binder")
+    grid = kwargs.pop("grid", None)
+    kwargs.pop("warmup", None)
+    kwargs["debug"] = kwargs.get("debug", fn.debug) or knobs.runtime.debug
+    kwargs["instrumentation_mode"] = knobs.compilation.instrumentation_mode
+
+    device = driver.active.get_current_device()
+    _, _, target, backend, binder = fn.device_caches[device]
+    bound, specialization, raw_options = binder(*named_args.values(), **kwargs)
+    options, signature, constants, attrs = fn._pack_args(backend, kwargs, bound, specialization, raw_options)
+    source = fn.ASTSource(fn, signature, constants, attrs)
+    context = ir.context()
+    ir.load_dialects(context)
+    backend.load_dialects(context)
+    module = source.make_ir(target, options, backend.get_codegen_implementation(options), backend.get_module_map(),
+                            context)
+    stages = {}
+    backend.add_stages(stages, options, source.language)
+    module = stages["ttir"](module, {**vars(options), "target": target})
+    ttir = str(module)
+
+    visible = [name for name, ty in signature.items() if ty != "constexpr"]
+    entry = module.get_entry_func_name()
+    if not entry or module.get_function(entry).get_num_args() != len(visible):
+        raise ValueError("TTIR arguments cannot be mapped to launch parameters")
+    grid = grid(bound) if callable(grid) else grid
+    grid = () if grid is None else tuple(grid)
+    bindings = {f"arg{index}": int(value) if isinstance(value, bool) else value
+                for index, name in enumerate(visible) if isinstance(value := bound[name], (bool, int, float))}
+    for index, dim in enumerate("xyz"):
+        if f"tt.get_program_id {dim}" in ttir:
+            bindings[f"pid_{dim}"] = 0
+        if f"tt.get_num_programs {dim}" in ttir:
+            if not grid:
+                raise ValueError(f"launch grid is required for num_programs_{dim}")
+            bindings[f"num_programs_{dim}"] = int(grid[index]) if index < len(grid) else 1
+    return {
+        "config": config, "ttir": ttir, "hardware_config": hardware_config,
+        "arg_bindings": ",".join(f"{name}={value}" for name, value in bindings.items()),
+        "compile_params": costmodel_compile_params(options),
+    }
+
+
+def select_costmodel_configs(configs, scores, equivalence_keys, top_k):
+    keep = min(len(configs), math.ceil(len(configs) * top_k) if isinstance(top_k, float) else top_k)
+    groups = {}
+    for config in configs:
+        score = scores.get(config, math.inf)
+        if math.isfinite(score) and score > 0:
+            groups.setdefault(equivalence_keys.get(config, config), []).append(config)
+    if not groups:
+        return list(configs), []
+    ordered_groups = sorted(groups.values(), key=lambda group: min(scores[config] for config in group))
+    primary, fallback = [], []
+    for group in ordered_groups:
+        (primary if len(primary) < keep else fallback).extend(group)
+    scored = set(primary) | set(fallback)
+    unscored = [config for config in configs if config not in scored]
+    remaining = max(0, keep - len(primary))
+    return primary + unscored[:remaining], fallback + unscored[remaining:]
+
+
+def prune_configs_by_costmodel(backend, fn, configs, named_args, runtime_kwargs, policy):
+    top_k = policy["top_k"]
+    keep = math.ceil(len(configs) * top_k) if isinstance(top_k, float) else top_k
+    if keep >= len(configs):
+        return configs, []
+    profile = resolve_autotune_hardware_config(backend.target.arch, policy.get("hardware_config", ""))
+    scores, keys = {}, {}
+    for config in configs:
+        try:
+            item = _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, profile)
+            _, scores[config] = costmodel_bench(item)
+            keys[config] = (item["ttir"], item["arg_bindings"], item["compile_params"])
+        except Exception as error:
+            _warn_costmodel(f"failed to prepare config {config}: {error}")
+    return select_costmodel_configs(configs, scores, keys, top_k)

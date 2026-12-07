@@ -14,7 +14,10 @@ def AddDynamicCVPipeline : Pass<"add_dynamic_cv_pipeline", "mlir::ModuleOp"> {
     let options = [
         Option<"compileOn91095", "compile-on-910-95",
         "bool", /*default*/"false",
-        "compile on 910_95">
+        "compile on 910_95">,
+        Option<"planComputeBlockDump", "plan-compute-block-dump",
+        "std::string", "\"\"",
+        "Write the PlanComputeBlock IR for the successful DynamicCV attempt">
     ];
     let dependentDialects = ["hivm::HIVMDialect", "bufferization::BufferizationDialect", "scope::ScopeDialect", "annotation::AnnotationDialect", "LLVM::LLVMDialect"];
 }

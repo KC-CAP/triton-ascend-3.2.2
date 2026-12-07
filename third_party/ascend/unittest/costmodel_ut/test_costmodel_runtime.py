@@ -1,6 +1,7 @@
 import importlib.util
 import builtins
 import json
+import os
 import sys
 import tempfile
 import types
@@ -67,6 +68,54 @@ class CostmodelRuntimeTest(unittest.TestCase):
     def test_parse_latency(self):
         self.assertAlmostEqual(self.cm.parse_latency("Estimated Time: 3.25 us"), 3.25)
         self.assertEqual(self.cm.parse_latency("noise"), float("inf"))
+
+    def test_model_pruning_keeps_equivalent_candidates_and_orders_fallback(self):
+        configs = ["wide", "fast", "same", "unscored", "slow"]
+        primary, fallback = self.cm.select_costmodel_configs(
+            configs, {"wide": 10, "fast": 2, "same": 2, "slow": 30},
+            {"fast": "shared", "same": "shared"}, 1,
+        )
+        self.assertEqual(primary, ["fast", "same"])
+        self.assertEqual(fallback, ["wide", "slow", "unscored"])
+        self.assertEqual(self.cm.select_costmodel_configs(configs, {}, {}, 0.25), (configs, []))
+        self.assertEqual(self.cm.select_costmodel_configs(configs, {"fast": 2}, {}, 0.25)[0],
+                         ["fast", "wide"])
+
+    def test_compile_params_include_current_dynamic_cv_and_workspace_flags(self):
+        opts = types.SimpleNamespace(enable_dynamic_cv_pipeline=True, compile_on_910_95=True,
+                                     buf_slot_num_of_veccore=3, set_workspace_multibuffer=2,
+                                     multibuffer=False, tile_mix_cube_loop=None)
+        self.assertEqual(dict(field.split("=") for field in self.cm.costmodel_compile_params(opts).split(",")), {
+            "enable_dynamic_cv_pipeline": "true", "compile_on_910_95": "true",
+            "buf_slot_num_of_veccore": "3", "set_workspace_multibuffer": "2", "multibuffer": "false",
+        })
+
+    def test_auto_profiles_match_target_and_explicit_path_overrides(self):
+        self.assertTrue(self.cm.resolve_autotune_hardware_config("Ascend910_9362").endswith("ascend_910b.json"))
+        self.assertTrue(self.cm.resolve_autotune_hardware_config("Ascend950PR_9579").endswith("ascend_davidv100.json"))
+        with self.assertRaises(ValueError):
+            self.cm.resolve_autotune_hardware_config("Ascend960")
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "device profile.json"
+            profile.write_text("{}", encoding="utf-8")
+            self.assertEqual(self.cm.resolve_autotune_hardware_config("Ascend960", profile), str(profile.resolve()))
+
+    def test_score_cache_tracks_changes_to_hardware_profile_contents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "hardware.json"
+            options = ["-ascend-perf-model", f"hardware-config={profile}"]
+            profile.write_text('{"clock": {"frequency_ghz": 1.85}}', encoding="utf-8")
+            before = self.cm.make_costmodel_cache_key("module {}", options, str(profile))
+            profile.write_text('{"clock": {"frequency_ghz": 1.65}}', encoding="utf-8")
+            after = self.cm.make_costmodel_cache_key("module {}", options, str(profile))
+        self.assertNotEqual(before, after)
+
+    def test_unavailable_native_model_is_not_cached(self):
+        with patch.object(self.cm, "load_costmodel_latency", return_value=None), \
+             patch.object(self.cm, "run_costmodel", return_value=None), \
+             patch.object(self.cm, "store_costmodel_latency") as store:
+            self.assertEqual(self.cm.costmodel_bench({"config": "a", "ttir": "module {}"}), ("a", float("inf")))
+        store.assert_not_called()
 
     def test_cache_namespace_variants(self):
         with patch.object(self.cm, "_triton_key", None):
@@ -138,14 +187,45 @@ class CostmodelRuntimeTest(unittest.TestCase):
                 return fake_libtriton
             return real_import(name, globals, locals, fromlist, level)
 
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8") as f:
-            f.write("module-from-file")
-            f.flush()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "kernel.ttir"
+            path.write_text("module-from-file", encoding="utf-8")
             with patch("builtins.__import__", fake_import):
-                self.assertEqual(self.cm.run_costmodel(f.name, ["-ascend-perf-model"]), "Estimated Time: 1.0 us")
+                self.assertEqual(self.cm.run_costmodel(path, ["-ascend-perf-model"]), "Estimated Time: 1.0 us")
 
         self.assertEqual(calls[0][0], "module-from-file")
         self.assertIn("-allow-unregistered-dialect", calls[0][1])
+
+    def test_compile_parameters_are_forwarded_and_keyed_per_candidate(self):
+        first = {
+            "config": "candidate",
+            "ttir": "module {}",
+            "arg_bindings": "arg1=3,pid_x=0",
+            "hardware_config": "/tmp/Ascend config.json",
+            "compile_params": "set_workspace_multibuffer=2,multibuffer=true",
+        }
+        second = {**first, "compile_params": "set_workspace_multibuffer=4,multibuffer=true"}
+        with patch.object(self.cm, "load_costmodel_latency", return_value=None), \
+             patch.object(self.cm, "store_costmodel_latency") as store, \
+             patch.object(self.cm, "run_costmodel", return_value="Estimated Time: 3.25 us") as run:
+            self.assertEqual(self.cm.costmodel_bench(first), ("candidate", 3.25))
+            self.assertEqual(self.cm.costmodel_bench(second), ("candidate", 3.25))
+
+        self.assertEqual(run.call_args_list[0].kwargs["extra_args"], [
+            "-ascend-perf-model",
+            "arg-bindings=arg1=3,pid_x=0 hardware-config=/tmp/Ascend config.json "
+            "compile-params=set_workspace_multibuffer=2,multibuffer=true",
+        ])
+        self.assertNotEqual(store.call_args_list[0].args[0], store.call_args_list[1].args[0])
+
+    def test_cache_isolated_for_explicit_dynamic_cv_model_opt_in(self):
+        key = "ASCEND_COSTMODEL_DYNAMIC_CV_SEGMENT_DAG_MODEL"
+        with patch.dict(os.environ):
+            os.environ.pop(key, None)
+            unset = self.cm.make_costmodel_cache_key("module {}", [])
+            os.environ[key] = ""
+            enabled = self.cm.make_costmodel_cache_key("module {}", [])
+        self.assertNotEqual(unset, enabled)
 
     def test_run_costmodel_exception_paths(self):
 
@@ -174,7 +254,7 @@ class CostmodelRuntimeTest(unittest.TestCase):
             {"config": cfg1, "ttir": "ttir1", "arg_bindings": "a=1", "hardware_config": "h1"})
         self.assertIs(config, cfg1)
         self.assertIsNone(latency)
-        self.assertEqual(pending, (cfg1, "ttir1", "a=1", "h1"))
+        self.assertEqual(pending, (cfg1, "ttir1", "a=1", "h1", ""))
 
         config, latency, pending = self.cm._normalize_costmodel_item({"config": cfg2, "ttir": ""})
         self.assertIs(config, cfg2)
@@ -187,7 +267,7 @@ class CostmodelRuntimeTest(unittest.TestCase):
         self.assertIsNone(pending)
 
         with patch.object(self.cm, "load_costmodel_latency", lambda _k: 1.23):
-            cfg, t = self.cm._eval_one_costmodel_item((cfg1, "ttir1", "a=1", "h1"))
+            cfg, t = self.cm._eval_one_costmodel_item((cfg1, "ttir1", "a=1", "h1", ""))
             self.assertIs(cfg, cfg1)
             self.assertAlmostEqual(t, 1.23)
 
@@ -204,8 +284,8 @@ class CostmodelRuntimeTest(unittest.TestCase):
         with patch.object(self.cm, "load_costmodel_latency", lambda _k: None), patch.object(
                 self.cm, "store_costmodel_latency",
                 lambda *_args, **_kwargs: None), patch.object(self.cm, "run_costmodel", fake_run):
-            out1 = self.cm._eval_one_costmodel_item((cfg1, "ttir1", "arg=1", ""))
-            out2 = self.cm._eval_one_costmodel_item((cfg2, "ttir2", "", ""))
+            out1 = self.cm._eval_one_costmodel_item((cfg1, "ttir1", "arg=1", "", ""))
+            out2 = self.cm._eval_one_costmodel_item((cfg2, "ttir2", "", "", ""))
 
         self.assertIs(out1[0], cfg1)
         self.assertAlmostEqual(out1[1], 9.9)

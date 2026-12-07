@@ -2260,14 +2260,15 @@ class AutoTilingTuner(Autotuner):
             if diagnostics is not None:
                 for config, _, _ in diagnostics.results:
                     if config not in pruned_configs:
-                        diagnostics.record(config, "pruned", "Removed by early_config_prune or perf_model/top_k.")
-            if self.enable_ubtuner or len(pruned_configs) > 1:
+                        diagnostics.record(config, "pruned", "Excluded from the primary autotune candidates.")
+            if self.enable_ubtuner or len(pruned_configs) > 1 or self._costmodel_fallback_configs:
 
                 def benchmark():
                     nonlocal did_benchmark
                     did_benchmark = True
                     bench_start = time.time()
-                    timings = self._batch_bench(*args, configs=pruned_configs, **kwargs)
+                    timings = self._benchmark_with_costmodel_fallback(
+                        pruned_configs, lambda candidates: self._batch_bench(*args, configs=candidates, **kwargs))
                     bench_end = time.time()
                     self.bench_time = bench_end - bench_start
                     self.cache[key] = builtins.min(timings, key=timings.get)
