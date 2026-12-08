@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Command-line entry point for the PlanComputeBlock UB cost model."""
 
 from __future__ import annotations
@@ -73,10 +72,9 @@ def _format_human(payload: Mapping[str, Any]) -> str:
     ))
     for cut in prepared["dynamic_cuts"]:
         family_values = ",".join(cut["family_values"]) or "-"
-        lines.append(
-            f"  {cut['seed_value']} b{cut['seed_producer_block']}->b{cut['activate_block']}: "
-            f"{cut['origin_frontier_bytes']}B->{cut['selected_frontier_bytes']}B; "
-            f"候选缓冲={family_values}")
+        lines.append(f"  {cut['seed_value']} b{cut['seed_producer_block']}->b{cut['activate_block']}: "
+                     f"{cut['origin_frontier_bytes']}B->{cut['selected_frontier_bytes']}B; "
+                     f"候选缓冲={family_values}")
     lines.extend((
         "",
         "d  m  Delta_d_B  Delta_m_B  Delta_dm_B  Delta_total_B  predicted_UB_B  verdict",
@@ -100,7 +98,8 @@ def _format_human(payload: Mapping[str, Any]) -> str:
     for name, value in payload["timing"]["first_run_us"].items():
         lines.append(f"  {name}: {value:.3f}")
     for name, stats in payload["timing"]["benchmark"].items():
-        lines.append(f"  {name}: median={stats['median_us']:.3f}, " f"p95={stats['p95_us']:.3f}, n={stats['runs']}")
+        lines.append(f"  {name}: median={stats['median_us']:.3f}, "
+                     f"p95={stats['p95_us']:.3f}, n={stats['runs']}")
     lines.extend(("", f"requested_reason: {payload['requested_result']['reason']}"))
     return "\n".join(lines)
 

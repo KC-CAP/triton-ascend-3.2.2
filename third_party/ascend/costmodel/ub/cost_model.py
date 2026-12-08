@@ -98,6 +98,7 @@ def run_cost_model(
 
 class UbCostModel:
     """Cache stages 1-4, then use stage 5 for one or more d/m pairs."""
+
     def __init__(self) -> None:
         self._cache: dict[tuple[str, int, str, str, str], PreparedCostModel] = {}
 

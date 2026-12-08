@@ -214,8 +214,7 @@ def resolve_autotune_hardware_config(target_arch, override=""):
             raise ValueError(f"no Ascend cost model profile for target {target_arch!r}")
         runtime_dir = Path(__file__).resolve().parent
         candidates = [
-            root / "costmodel" / "configs" / filename
-            for root in (runtime_dir.parent, runtime_dir.parent.parent)
+            root / "costmodel" / "configs" / filename for root in (runtime_dir.parent, runtime_dir.parent.parent)
         ]
     for path in candidates:
         if path.is_file():
@@ -229,13 +228,22 @@ def costmodel_compile_params(options):
     # num_stages supplies a local-buffer default. An explicit multibuffer
     # value must win when both are present in the compiler options.
     names = (
-        "enable_dynamic_cv_pipeline", "compile_on_910_95",
-        "buf_slot_num_of_veccore", "buf_slot_num_of_crosscore", "buf_slot_num_of_gm",
-        "enable_buffer_insert_optimization", "enable_ub_refine_opt", "enable_cube_block_merge",
-        "set_workspace_multibuffer", "num_stages", "multibuffer",
+        "enable_dynamic_cv_pipeline",
+        "compile_on_910_95",
+        "buf_slot_num_of_veccore",
+        "buf_slot_num_of_crosscore",
+        "buf_slot_num_of_gm",
+        "enable_buffer_insert_optimization",
+        "enable_ub_refine_opt",
+        "enable_cube_block_merge",
+        "set_workspace_multibuffer",
+        "num_stages",
+        "multibuffer",
         "limit_auto_multi_buffer_only_for_local_buffer",
-        "limit_auto_multi_buffer_of_local_buffer", "limit_auto_multi_buffer_buffer",
-        "tile_mix_cube_loop", "tile_mix_vector_loop",
+        "limit_auto_multi_buffer_of_local_buffer",
+        "limit_auto_multi_buffer_buffer",
+        "tile_mix_cube_loop",
+        "tile_mix_vector_loop",
     )
     params = {name: getattr(options, name, None) for name in names}
     if mode := getattr(options, "multibuffer_mode", None):
@@ -243,8 +251,39 @@ def costmodel_compile_params(options):
         if gm_buffers > 1:
             params["set_workspace_multibuffer"] = gm_buffers
         params["limit_auto_multi_buffer_only_for_local_buffer"] = gm_buffers <= 1
-    return ",".join(f"{key}={str(value).lower() if isinstance(value, bool) else value}"
-                    for key, value in params.items() if value is not None)
+    return ",".join(
+        f"{key}={str(value).lower() if isinstance(value, bool) else value}" for key, value in params.items()
+        if value is not None)
+
+
+def parse_autotune_ub_peak_bits(stdout):
+    peaks = re.findall(r"\[AscendNPU IR\] Allocated UB size\s*=\s*(\d+)\s+bits\b", stdout)
+    return max(map(int, peaks), default=None)
+
+
+def enforce_autotune_ub_budget(stdout, budget_bytes):
+    from triton.compiler.errors import CompileTimeAssertionFailure
+    from triton.runtime.errors import OutOfResources
+
+    peak_bits = parse_autotune_ub_peak_bits(stdout)
+    if peak_bits is None:
+        raise CompileTimeAssertionFailure(None, None, "BiSheng did not report the allocated UB size")
+    if peak_bits > 8 * budget_bytes:
+        raise OutOfResources((peak_bits + 7) // 8, budget_bytes, "autotune UB budget (bytes)")
+    return peak_bits
+
+
+def ub_model_coordinates(options):
+    if (not options.enable_dynamic_cv_pipeline or options.vf_merge_level != 0 or not options.multibuffer
+            or options.buf_slot_num_of_crosscore != 1 or options.buf_slot_num_of_gm != 1
+            or options.set_workspace_multibuffer not in (None, 0) or options.enable_preload is not False
+            or options.enable_ubuf_saving):
+        return None
+    mode = dict(options.multibuffer_mode or ())
+    d, m = options.buf_slot_num_of_veccore, mode.pop("ub", None)
+    if mode == {"gm": 1, "l1": 1, "l0c": 1} and d in range(1, 4) and m in range(1, 5):
+        return d, m
+    return None
 
 
 def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardware_config):
@@ -260,13 +299,24 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardwar
         raise ValueError("launch and configuration both supply a tunable argument")
     kwargs.update(config.all_kwargs())
     kwargs.update(getattr(config, "ubtune_cfg", {}) or {})
+    use_ub_budget = "autotune_ub_budget_bytes" in runtime_kwargs
+    if use_ub_budget:
+        # Evaluate launch-time heuristics before compiling the resolved anchor.
+        kwargs["warmup"] = False
     while isinstance(fn, Heuristics):
         for name, heuristic in fn.values.items():
             kwargs[name] = heuristic({**named_args, **kwargs})
         fn = fn.fn
     if not isinstance(fn, JITFunction) or config.pre_hook or fn.pre_run_hooks:
         raise ValueError("launch specialization may change outside the JIT binder")
+    if use_ub_budget:
+        # Match _make_kernel_call, including options applied after Config expansion.
+        for name in ("autotune_ub_budget_bytes", "autotune_ub_vf_merge_level"):
+            kwargs[name] = runtime_kwargs[name]
+        if "block_batching_factor" not in fn.arg_names:
+            kwargs.setdefault("block_batching_factor", 1)
     grid = kwargs.pop("grid", None)
+    launch_grid = grid
     kwargs.pop("warmup", None)
     kwargs["debug"] = kwargs.get("debug", fn.debug) or knobs.runtime.debug
     kwargs["instrumentation_mode"] = knobs.compilation.instrumentation_mode
@@ -292,8 +342,11 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardwar
         raise ValueError("TTIR arguments cannot be mapped to launch parameters")
     grid = grid(bound) if callable(grid) else grid
     grid = () if grid is None else tuple(grid)
-    bindings = {f"arg{index}": int(value) if isinstance(value, bool) else value
-                for index, name in enumerate(visible) if isinstance(value := bound[name], (bool, int, float))}
+    bindings = {
+        f"arg{index}": int(value) if isinstance(value, bool) else value
+        for index, name in enumerate(visible)
+        if isinstance(value := bound[name], (bool, int, float))
+    }
     for index, dim in enumerate("xyz"):
         if f"tt.get_program_id {dim}" in ttir:
             bindings[f"pid_{dim}"] = 0
@@ -301,11 +354,22 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardwar
             if not grid:
                 raise ValueError(f"launch grid is required for num_programs_{dim}")
             bindings[f"num_programs_{dim}"] = int(grid[index]) if index < len(grid) else 1
-    return {
-        "config": config, "ttir": ttir, "hardware_config": hardware_config,
+    item = {
+        "config": config,
+        "ttir": ttir,
+        "hardware_config": hardware_config,
         "arg_bindings": ",".join(f"{name}={value}" for name, value in bindings.items()),
         "compile_params": costmodel_compile_params(options),
     }
+    if use_ub_budget and (coords := ub_model_coordinates(options)) is not None:
+        fixed_options = tuple((name, repr(value))
+                              for name, value in sorted(vars(options).items())
+                              if name not in {"buf_slot_num_of_veccore", "multibuffer_mode"})
+        item["ub_group"] = (ttir, item["arg_bindings"], fixed_options)
+        item["ub_coordinates"] = coords
+        if coords == (1, 1):
+            item["ub_anchor"] = (fn, tuple(named_args.values()), {**kwargs, "grid": launch_grid})
+    return item
 
 
 def select_costmodel_configs(configs, scores, equivalence_keys, top_k):
@@ -327,18 +391,93 @@ def select_costmodel_configs(configs, scores, equivalence_keys, top_k):
     return primary + unscored[:remaining], fallback + unscored[remaining:]
 
 
+def select_ub_budgeted_configs(configs, scores, equivalence_keys, top_k, estimates, budget, margin):
+    if not estimates:
+        return select_costmodel_configs(configs, scores, equivalence_keys, top_k)
+    keep = min(len(configs), math.ceil(len(configs) * top_k) if isinstance(top_k, float) else top_k)
+    feasible, uncertain, over = [], [], []
+    for config in configs:
+        peak = estimates.get(config)
+        if peak is None:
+            uncertain.append(config)
+        elif peak + margin <= budget:
+            feasible.append(config)
+        elif peak - margin > budget:
+            over.append(config)
+        else:
+            uncertain.append(config)
+    feasible, uncertain, over = (select_costmodel_configs(group, scores, equivalence_keys, len(group))[0]
+                                 for group in (feasible, uncertain, over))
+    # Give an unknown or near-budget candidate a verification slot when possible.
+    feasible_slots = keep - bool(uncertain and keep > 1)
+    primary = feasible[:feasible_slots]
+    uncertain_slots = keep - len(primary)
+    primary += uncertain[:uncertain_slots]
+    available = feasible[feasible_slots:] + uncertain[uncertain_slots:] + over
+    remaining = keep - len(primary)
+    return primary + available[:remaining], available[remaining:]
+
+
+def _estimate_ub_groups(groups):
+    if not groups:
+        return {}
+    try:
+        from ..costmodel.ub import UbCostModel
+    except ModuleNotFoundError as error:
+        if error.name not in ("triton.backends.ascend.costmodel", "triton.backends.ascend.costmodel.ub"):
+            raise
+        from third_party.ascend.costmodel.ub import UbCostModel
+    from ..reuse.context import exact_request_scope
+
+    model = UbCostModel()
+    estimates = {}
+    for items in groups.values():
+        anchor = next((item["ub_anchor"] for item in items if "ub_anchor" in item), None)
+        if anchor is None or len({item["ub_coordinates"] for item in items}) < 2:
+            continue
+        fn, args, kwargs = anchor
+        try:
+            with exact_request_scope():
+                kernel = fn.run(*args, warmup=True, **kwargs)
+            if hasattr(kernel, "result"):
+                kernel = kernel.result()
+            peak_bytes = (kernel.metadata.autotune_ub_peak_bits + 7) // 8
+            for item in items:
+                if item["ub_coordinates"] == (1, 1):
+                    estimates[item["config"]] = peak_bytes
+            plan_ir = getattr(kernel.metadata, "autotune_ub_plan_ir", None)
+            if not plan_ir:
+                continue
+            deltas = {(result.intra_cache_num, result.multibuffer_num): result.total_from_11_bytes
+                      for result in model.evaluate_all(model.prepare(plan_ir))}
+            for item in items:
+                delta = deltas.get(item["ub_coordinates"])
+                if delta is not None:
+                    estimates[item["config"]] = max(0, peak_bytes + delta)
+        except Exception as error:
+            _warn_costmodel(f"UB baseline unavailable for {items[0]['config']}: {error}")
+    return estimates
+
+
 def prune_configs_by_costmodel(backend, fn, configs, named_args, runtime_kwargs, policy):
     top_k = policy["top_k"]
     keep = math.ceil(len(configs) * top_k) if isinstance(top_k, float) else top_k
     if keep >= len(configs):
         return configs, []
     profile = resolve_autotune_hardware_config(backend.target.arch, policy.get("hardware_config", ""))
-    scores, keys = {}, {}
+    scores, keys, groups = {}, {}, {}
+    budget = policy.get("ub_budget_bytes")
     for config in configs:
         try:
             item = _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, profile)
+            if budget is not None and "ub_group" in item:
+                groups.setdefault(item["ub_group"], []).append(item)
             _, scores[config] = costmodel_bench(item)
             keys[config] = (item["ttir"], item["arg_bindings"], item["compile_params"])
         except Exception as error:
             _warn_costmodel(f"failed to prepare config {config}: {error}")
+    if budget is not None:
+        estimates = _estimate_ub_groups(groups)
+        return select_ub_budgeted_configs(configs, scores, keys, top_k, estimates, budget,
+                                          policy.get("ub_margin_bytes", 0))
     return select_costmodel_configs(configs, scores, keys, top_k)

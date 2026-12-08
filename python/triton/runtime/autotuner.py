@@ -94,11 +94,24 @@ class Autotuner(KernelInterface):
                     policy = {}
                 if not isinstance(policy, Mapping):
                     raise TypeError("prune_configs_by['costmodel'] must be True or a mapping")
-                if set(policy) - {"top_k", "hardware_config"}:
-                    raise ValueError("costmodel options are top_k and hardware_config")
+                ub_options = {"ub_margin_bytes", "vf_merge_level"}
+                if unknown := set(policy) - {"top_k", "hardware_config", "ub_budget_bytes"} - ub_options:
+                    raise ValueError(f"unknown costmodel options: {', '.join(sorted(unknown))}")
                 top_k = policy.get("top_k", 0.25)
                 if not ((type(top_k) is int and top_k > 0) or (type(top_k) is float and 0 < top_k <= 1)):
                     raise ValueError("costmodel top_k must be a positive integer or a ratio in (0, 1]")
+                if "ub_budget_bytes" in policy:
+                    budget = policy["ub_budget_bytes"]
+                    margin = policy.get("ub_margin_bytes", 0)
+                    if type(budget) is not int or budget <= 0:
+                        raise ValueError("costmodel ub_budget_bytes must be a positive integer")
+                    if type(margin) is not int or margin < 0:
+                        raise ValueError("costmodel ub_margin_bytes must be a nonnegative integer")
+                    if "vf_merge_level" in policy and (type(policy["vf_merge_level"]) is not int
+                                                       or policy["vf_merge_level"] != 0):
+                        raise ValueError("costmodel vf_merge_level must be 0 when specified")
+                elif ub_options & policy.keys():
+                    raise ValueError("costmodel ub_margin_bytes and vf_merge_level require ub_budget_bytes")
                 self.costmodel_options = {**policy, "top_k": top_k}
 
         self.fn = fn
@@ -229,6 +242,8 @@ class Autotuner(KernelInterface):
         return False
 
     def run(self, *args, **kwargs):
+        if "ub_budget_bytes" in (self.costmodel_options or {}):
+            raise ValueError("costmodel ub_budget_bytes requires the Ascend A5 autotuner")
         self.nargs = dict(zip(self.arg_names, args))
         used_cached_result = True
         if len(self.configs) > 1:
@@ -246,9 +261,9 @@ class Autotuner(KernelInterface):
                 def benchmark():
                     bench_start = time.time()
                     timings = self._benchmark_with_costmodel_fallback(
-                        pruned_configs, lambda candidates: {
-                            config: self._bench(*args, config=config, **kwargs) for config in candidates
-                        })
+                        pruned_configs, lambda candidates:
+                        {config: self._bench(*args, config=config, **kwargs)
+                         for config in candidates})
                     bench_end = time.time()
                     self.bench_time = bench_end - bench_start
                     self.cache[key] = builtins.min(timings, key=timings.get)
@@ -312,16 +327,17 @@ class Autotuner(KernelInterface):
             try:
                 backend = make_backend(driver.active.get_current_target())
                 if prune := getattr(backend, "prune_configs_by_costmodel", None):
-                    pruned_configs, self._costmodel_fallback_configs = prune(
-                        self.fn, pruned_configs, self.nargs, kwargs, self.costmodel_options)
+                    pruned_configs, self._costmodel_fallback_configs = prune(self.fn, pruned_configs, self.nargs,
+                                                                             kwargs, self.costmodel_options)
             except Exception as error:
                 warnings.warn(f"Costmodel pruning failed: {error}. Benchmarking all remaining configurations.",
                               RuntimeWarning, stacklevel=2)
         return pruned_configs
 
     def _benchmark_with_costmodel_fallback(self, primary, benchmark):
-        fallback = self._costmodel_fallback_configs
-        if not fallback:
+        fallback = getattr(self, "_costmodel_fallback_configs", ())
+        budget = (getattr(self, "costmodel_options", None) or {}).get("ub_budget_bytes")
+        if not fallback and budget is None:
             return benchmark(primary)
 
         def finite_timings(timings):
@@ -332,18 +348,27 @@ class Autotuner(KernelInterface):
                     valid[config] = timing
             return valid
 
-        try:
-            timings = finite_timings(benchmark(primary))
-        except RuntimeError:
-            timings = {}
+        timings = {}
+        if primary:
+            try:
+                timings = finite_timings(benchmark(primary))
+            except RuntimeError:
+                if not fallback:
+                    raise
         if timings:
             return timings
-        timings = finite_timings(benchmark(fallback))
+        if fallback:
+            timings = finite_timings(benchmark(fallback))
         if not timings:
+            if budget is not None:
+                raise AutotunerError(f"No configuration verified within the {budget}-byte UB budget produced a finite "
+                                     "benchmark result")
             raise AutotunerError("No finite benchmark results from costmodel candidates or fallback configurations")
         return timings
 
     def warmup(self, *args, **kwargs):
+        if "ub_budget_bytes" in (self.costmodel_options or {}):
+            raise ValueError("costmodel ub_budget_bytes requires the Ascend A5 autotuner")
         self.nargs = dict(zip(self.arg_names, args))
         ret = []
         for autotune_config in self.prune_configs(kwargs):

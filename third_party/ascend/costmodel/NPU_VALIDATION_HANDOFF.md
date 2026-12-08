@@ -116,6 +116,12 @@ python -m third_party.ascend.costmodel.npu_compare compare "$run/manifest.json" 
 
 真实联合搜索先用 `collect ... --config d1_m1` 采基线，候选独立运行到 TTIR 为止。用同一份 manifest、预测文件和仅含基线的观测文件执行 `compare`，读取选定预算的 `joint.attempted_configs`。此时全量最优标记为不完整，候选名单仍可使用。按名单执行完整编译与实测，可重复传 `collect --config` 指定候选。基线已采集时在同一轮调优里复用。最后另用独立的全量观测文件重放这份名单，出具命中和损失，并记录真实联合路径和全量路径的调优墙钟。
 
+### 在算子内验证 TA 联合调优
+
+在 A5 的 Fused Attention 或 ZJ `_attn_fwd` 上使用同一组展开后的 `Config`，每个受支持 tile 保留 `(d,m)=(1,1)`，并按 [TA 接入示例](README.md#autotune-within-a-ub-budget-on-a5) 设置 `prune_configs_by["costmodel"]`。保留用例的正确性检查和原有 benchmarker。全量组用 `top_k=1.0`，联合组用目标比例，两组固定 `ub_budget_bytes`、VF、输入、早期剪枝和其他编译条件。每组用独立进程和空的 `TRITON_CACHE_DIR` 采集冷启动墙钟，同一次搜索允许基线复用已编译产物。
+
+从 `best_config` 记录最终组合，从返回 kernel 的 `metadata.autotune_ub_peak_bits` 记录最终编译峰值。回传两组的实际编译次数、`do_bench` 候选数、基线编译和回退次数、调优墙钟、实测最优命中及 `T_selected / T_best(B) - 1`。联合策略会在主候选全部失败时回退，因此实际尝试数可能超过初始 shortlist。离线重放用于诊断误筛，实际 `@triton.autotune` 跑测用于评估调优成本。
+
 ## 4. 验收回传和精度迭代
 
 - **先打通**，在同一设备版本上每组至少选一个真实用例。通过原仓正确性检查后，按基线、一个单轴变化和一个组合配置跑，保留未支持及回退样本。确认算子源目录、脚本运行目录、环境变量、目标 kernel 名和版本可复现。

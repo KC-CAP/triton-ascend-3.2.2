@@ -55,9 +55,11 @@ def compile_attention(output_dir):
     options = NPUOptions(
         arch="Ascend950PR_9579",
         enable_dynamic_cv_pipeline=True,
+        enable_preload=False,
         set_workspace_multibuffer=0,
-        multibuffer=False,
+        multibuffer_mode={"ub": 1, "gm": 1, "l1": 1, "l0c": 1},
         vf_merge_level=0,
+        autotune_ub_budget_bytes=224 * 1024,
         buf_slot_num_of_veccore=1,
         buf_slot_num_of_crosscore=1,
         buf_slot_num_of_gm=1,
@@ -76,9 +78,11 @@ def compile_attention(output_dir):
     if plan_path.exists():
         raise FileExistsError(f"Use a fresh output directory: {plan_path}")
     (output_dir / "attention.ttir").write_text(ttir, encoding="utf-8")
-    ttadapter = ttir_to_linalg(module, metadata, options, plan_compute_block_dump=str(plan_path))
+    ttadapter = ttir_to_linalg(module, metadata, options)
+    plan_ir = metadata["autotune_ub_plan_ir"]
+    plan_path.write_text(plan_ir, encoding="utf-8")
     (output_dir / "attention.ttadapter.mlir").write_text(ttadapter, encoding="utf-8")
-    return ttir, plan_path.read_text(encoding="utf-8")
+    return ttir, plan_ir
 
 
 def main():
@@ -95,9 +99,12 @@ def main():
     os.environ["ASCEND_COSTMODEL_DYNAMIC_CV_SEGMENT_DAG_MODEL"] = "1"
     hardware_config = f" hardware-config={args.hardware_config.resolve()}" if args.hardware_config else ""
     scenarios = {
-        "roofline_base": "",
-        "workspace_2": "set_workspace_multibuffer=2,multibuffer=true",
-        "dynamic_cv_off": "enable_dynamic_cv_pipeline=false",
+        "roofline_base":
+        "",
+        "workspace_2":
+        "set_workspace_multibuffer=2,multibuffer=true",
+        "dynamic_cv_off":
+        "enable_dynamic_cv_pipeline=false",
         "dynamic_cv_3":
         "enable_dynamic_cv_pipeline=true,compile_on_910_95=true,"
         "buf_slot_num_of_veccore=3,buf_slot_num_of_crosscore=1,buf_slot_num_of_gm=1",

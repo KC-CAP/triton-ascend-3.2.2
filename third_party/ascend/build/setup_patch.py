@@ -654,7 +654,9 @@ def patch_module(mod):
 
     def get_package_dirs():
         yield from _orig_get_package_dirs()
-        yield ("triton.backends.ascend.costmodel.configs", os.path.join("third_party", "ascend", "costmodel", "configs"))
+        yield ("triton.backends.ascend.costmodel.configs", os.path.join("third_party", "ascend", "costmodel",
+                                                                        "configs"))
+        yield ("triton.backends.ascend.costmodel.ub", os.path.join("third_party", "ascend", "costmodel", "ub"))
         if mod.check_env_flag("TRITON_BUILD_TD", "OFF"):
             yield ("triton_dist",
                    os.path.join("third_party", "ascend", "Triton-distributed-ascend", "python", "triton_dist"))
@@ -666,6 +668,8 @@ def patch_module(mod):
     def get_packages():
         yield from _orig_get_packages()
         yield "triton.backends.ascend.costmodel.configs"
+        yield "triton.backends.ascend.costmodel.ub"
+        yield "triton.backends.ascend.costmodel.ub.stages"
         yield "triton.backends.ascend.reuse"
         yield "triton.backends.ascend.reuse.dsl"
         if mod.check_env_flag("TRITON_BUILD_TD", "OFF"):
@@ -751,6 +755,7 @@ def _build_setup_kwargs(mod, kwargs):
     # package_data for distributed
     package_data = dict(kwargs.get("package_data") or {})
     package_data["triton.backends.ascend.costmodel.configs"] = ["*.json"]
+    package_data["triton.backends.ascend.costmodel.ub"] = ["*.json"]
     if mod.check_env_flag("TRITON_BUILD_TD", "OFF"):
         package_data["triton_dist"] = ["*.py", "*.pyi"]
     if package_data:

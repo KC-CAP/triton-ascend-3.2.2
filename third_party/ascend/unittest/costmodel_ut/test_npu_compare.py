@@ -19,14 +19,24 @@ def sample():
     }
     measurements = {
         "base": {
-            "compile_status": "ok", "effective": {"d": 1}, "correct": True,
-            "peak_bytes": 1024, "no_reuse_bytes": 1024, "reused": False,
-            "launches_per_call": 1, "round_us": [99, 100, 101],
+            "compile_status": "ok",
+            "effective": {"d": 1},
+            "correct": True,
+            "peak_bytes": 1024,
+            "no_reuse_bytes": 1024,
+            "reused": False,
+            "launches_per_call": 1,
+            "round_us": [99, 100, 101],
         },
         "candidate": {
-            "compile_status": "ok", "effective": {"d": 3}, "correct": True,
-            "peak_bytes": 1248, "no_reuse_bytes": 1248, "reused": False,
-            "launches_per_call": 1, "round_us": [89, 90, 91],
+            "compile_status": "ok",
+            "effective": {"d": 3},
+            "correct": True,
+            "peak_bytes": 1248,
+            "no_reuse_bytes": 1248,
+            "reused": False,
+            "launches_per_call": 1,
+            "round_us": [89, 90, 91],
         },
     }
     return manifest, predictions, measurements
@@ -35,8 +45,11 @@ def sample():
 def joint_sample():
     manifest, predictions, measurements = sample()
     manifest["joint_ranking"] = {
-        "ub_budgets_bytes": [1200, 1300], "budget_pcts": [50], "tolerance_pct": 2,
-        "ub_margin_bytes": 16, "verify_candidates": 0,
+        "ub_budgets_bytes": [1200, 1300],
+        "budget_pcts": [50],
+        "tolerance_pct": 2,
+        "ub_margin_bytes": 16,
+        "verify_candidates": 0,
     }
     predictions["base"]["plan_ir_sha256"] = "same-plan"
     measurements["base"]["plan_ir_sha256"] = "same-plan"
@@ -44,6 +57,7 @@ def joint_sample():
 
 
 class NpuComparisonTest(unittest.TestCase):
+
     def test_reports_paired_deltas_and_gain_error(self):
         result = compare(*sample())
         row = result["rows"]["candidate"]
@@ -169,8 +183,9 @@ class NpuComparisonTest(unittest.TestCase):
         manifest, predictions, measurements = joint_sample()
         manifest["configs"]["unknown"] = {"expected": {"d": 2}}
         predictions["unknown"] = {"body_us": 50}
-        measurements["unknown"] = {**measurements["candidate"], "effective": {"d": 2}, "round_us": [80],
-                                   "peak_bytes": 1250}
+        measurements["unknown"] = {
+            **measurements["candidate"], "effective": {"d": 2}, "round_us": [80], "peak_bytes": 1250
+        }
         manifest["joint_ranking"].update(ub_budgets_bytes=[1280], budget_pcts=[66], verify_candidates=1)
         report = compare(manifest, predictions, measurements)["joint_ranking"]["ub_budgets"][0]
         self.assertEqual(report["points"]["candidate"]["model_ub_state"], "verify")

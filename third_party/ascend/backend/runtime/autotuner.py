@@ -34,6 +34,7 @@ import threading
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import itertools
 from collections.abc import Sequence
 from dataclasses import asdict, is_dataclass
@@ -2148,6 +2149,11 @@ class AutoTilingTuner(Autotuner):
         key.append(("compile_mode", compile_mode))
         if self.user_specified_multibuffer_mode is not None:
             key.append(("multibuffer_mode", self.user_specified_multibuffer_mode))
+        if "autotune_ub_budget_bytes" in kwargs:
+            key.append(
+                ("costmodel_ub", (kwargs["autotune_ub_budget_bytes"], self.costmodel_options.get("ub_margin_bytes", 0),
+                                  kwargs.get("autotune_ub_vf_merge_level"), str(self.costmodel_options["top_k"]),
+                                  str(self.costmodel_options.get("hardware_config") or ""))))
 
         key = tuple(key)
         if key not in self.cache:
@@ -2245,8 +2251,33 @@ class AutoTilingTuner(Autotuner):
         if "block_batching_factor" not in getattr(self, "arg_names", ()):
             options.setdefault("block_batching_factor", 1)
 
+    def _apply_costmodel_ub_policy(self, options):
+        policy = getattr(self, "costmodel_options", None) or {}
+        if "ub_budget_bytes" not in policy:
+            return False
+        if self.enable_ubtuner:
+            raise ValueError("costmodel ub_budget_bytes cannot be used together with ubtuner")
+        if knobs.compilation.override:
+            raise ValueError("costmodel ub_budget_bytes requires compilation with TRITON_KERNEL_OVERRIDE disabled")
+        if knobs.runtime.add_stages_inspection_hook is not None:
+            raise ValueError("costmodel ub_budget_bytes requires the standard Ascend compilation stages")
+        reserved = {"autotune_ub_budget_bytes", "autotune_ub_vf_merge_level"}
+        if reserved.intersection(self.arg_names):
+            raise ValueError("kernel parameters conflict with the internal costmodel UB options")
+        fn = self.fn
+        while isinstance(fn, triton.runtime.Heuristics):
+            if reserved.intersection(fn.values):
+                raise ValueError("kernel heuristics cannot set the internal costmodel UB options")
+            fn = fn.fn
+        if not isinstance(fn, triton.runtime.JITFunction):
+            raise ValueError("costmodel ub_budget_bytes requires a triton.jit kernel")
+        options["autotune_ub_budget_bytes"] = policy["ub_budget_bytes"]
+        options["autotune_ub_vf_merge_level"] = policy.get("vf_merge_level")
+        return True
+
     def _run_autotune(self, *args, **kwargs):
         kwargs = _remove_deprecated_npu_options(kwargs)
+        budget_enabled = self._apply_costmodel_ub_policy(kwargs)
         self._inject_grid_num_tiles(kwargs)
         key = self.generate_key_and_configs(*args, **kwargs)
         cache_miss = key not in self.cache
@@ -2261,7 +2292,8 @@ class AutoTilingTuner(Autotuner):
                 for config, _, _ in diagnostics.results:
                     if config not in pruned_configs:
                         diagnostics.record(config, "pruned", "Excluded from the primary autotune candidates.")
-            if self.enable_ubtuner or len(pruned_configs) > 1 or self._costmodel_fallback_configs:
+            if (budget_enabled or self.enable_ubtuner or len(pruned_configs) > 1
+                    or getattr(self, "_costmodel_fallback_configs", ())):
 
                 def benchmark():
                     nonlocal did_benchmark
@@ -2305,6 +2337,8 @@ class AutoTilingTuner(Autotuner):
             key_names.append("compile_mode")
             if self.user_specified_multibuffer_mode is not None:
                 key_names.append("multibuffer_mode")
+            if budget_enabled:
+                key_names.append("costmodel_ub")
             key_fields = ", ".join(f"{name}={value[1]!r}" if isinstance(value, tuple) and len(value) == 2
                                    and value[0] == name else f"{name}={value!r}" for name, value in zip(key_names, key))
             print(f"Triton autotuning for function {self.base_fn.__name__},\n"
@@ -2317,16 +2351,18 @@ class AutoTilingTuner(Autotuner):
         ub_cfg = dict(getattr(config, "ubtune_cfg", {}))
         final_kwargs = dict(config.all_kwargs(), **kwargs)
         final_kwargs.update(ub_cfg)
+        if budget_enabled:
+            self._apply_costmodel_ub_policy(final_kwargs)
         self._default_block_batching(final_kwargs)
         if single_config_cache_pending:
             self._record_user_config(config, "running", "Single-config execution did not complete.")
         if config.pre_hook is not None:
             config.pre_hook({**self.nargs, **final_kwargs})
         try:
-            ret = self.fn.run(
-                *args,
-                **final_kwargs,
-            )
+            from triton.backends.ascend.reuse.context import exact_request_scope
+
+            with exact_request_scope() if budget_enabled else nullcontext():
+                ret = self.fn.run(*args, **final_kwargs)
             if single_config_cache_pending:
                 self.cache[key] = config
                 self._record_user_config(config, "selected", "Only one config remains; executed without benchmarking.")
@@ -2634,7 +2670,8 @@ class AutoTilingTuner(Autotuner):
 
         parser_mode = getattr(self, "parser_mode", None) or "vector"
         cv_parse_result = getattr(self, "cv_parse_result", None)
-        if parser_mode in ("cube", "mix") and cv_parse_result is not None:
+        if ("autotune_ub_budget_bytes" not in kwargs and parser_mode in ("cube", "mix")
+                and cv_parse_result is not None):
             run_fns = self._prune_by_time_limit(run_fns)
 
         use_profiling = knobs.ascend.bench_method.lower() == "npu"
@@ -2693,6 +2730,9 @@ class AutoTilingTuner(Autotuner):
         ub_cfg = dict(getattr(config, "ubtune_cfg", {}))
         if ub_cfg:
             current.update(ub_cfg)
+        if "autotune_ub_budget_bytes" in meta:
+            current["autotune_ub_budget_bytes"] = meta["autotune_ub_budget_bytes"]
+            current["autotune_ub_vf_merge_level"] = meta["autotune_ub_vf_merge_level"]
         self._default_block_batching(current)
         full_nargs = {**self.nargs, **current}
 
@@ -2732,6 +2772,7 @@ class AutoTilingTuner(Autotuner):
         # refer to triton.runtime.jit.KernelInterface.warmup, and wrap args with MockTensor.wrap_dtype
         args = tuple(map(MockTensor.wrap_dtype, args))
         kwargs = _remove_deprecated_npu_options(kwargs)
+        self._apply_costmodel_ub_policy(kwargs)
         self._inject_grid_num_tiles(kwargs)
         _ = self.generate_key_and_configs(*args, **kwargs)
         pruned_configs = self.prune_configs(kwargs)
