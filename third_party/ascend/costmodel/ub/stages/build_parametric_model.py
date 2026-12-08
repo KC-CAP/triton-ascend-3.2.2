@@ -67,31 +67,36 @@ def build_parametric_model(
     dynamic_families = _reduce_dynamic_families(analysis.dynamic_families)
     dynamic_delta = tuple(
         sum((family.effective_counts[index] - family.effective_counts[0]) * family.aligned_bytes
-            for family in dynamic_families) for index in range(3))
+            for family in dynamic_families)
+        for index in range(3))
     ordinary_step = sum(family.delta_step_bytes for family in analysis.ordinary_families)
     ordinary_steps = (ordinary_step, ) * 3
     coupled = tuple((0, 0, 0, 0) for _ in range(3))
     entries = _project_memory_entries(analysis.ordinary_families, analysis.excluded_families, profile)
     dependency_summary = {
         **analysis.dependency_summary,
-        "broad_dependency_count": len(analysis.dependencies),
-        "supported_family_count": len(dynamic_families),
-        "supported_family_bytes": sum(family.aligned_bytes for family in dynamic_families),
-        "effective_selector_counts": list(DYNAMIC_SELECTOR_EFFECTIVE_COUNTS),
-        "dynamic_delta_table_bytes": list(dynamic_delta),
-        "reduction_rule": DYNAMIC_REDUCTION_RULE_ID,
-        "scope": "loop-local-weighted-dependency-cut",
-        "family_ledger": [
-            {
-                "origin": family.origin,
-                "seed_dependencies": list(family.seed_dependencies),
-                "producer_block": family.producer_block,
-                "consumer_blocks": list(family.consumer_blocks),
-                "aligned_bytes": family.aligned_bytes,
-                "selection_rule": family.selection_rule,
-            }
-            for family in dynamic_families
-        ],
+        "broad_dependency_count":
+        len(analysis.dependencies),
+        "supported_family_count":
+        len(dynamic_families),
+        "supported_family_bytes":
+        sum(family.aligned_bytes for family in dynamic_families),
+        "effective_selector_counts":
+        list(DYNAMIC_SELECTOR_EFFECTIVE_COUNTS),
+        "dynamic_delta_table_bytes":
+        list(dynamic_delta),
+        "reduction_rule":
+        DYNAMIC_REDUCTION_RULE_ID,
+        "scope":
+        "loop-local-weighted-dependency-cut",
+        "family_ledger": [{
+            "origin": family.origin,
+            "seed_dependencies": list(family.seed_dependencies),
+            "producer_block": family.producer_block,
+            "consumer_blocks": list(family.consumer_blocks),
+            "aligned_bytes": family.aligned_bytes,
+            "selection_rule": family.selection_rule,
+        } for family in dynamic_families],
     }
     return PreparedCostModel(
         model_version=MODEL_VERSION,

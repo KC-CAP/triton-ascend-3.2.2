@@ -73,17 +73,16 @@ class CostmodelRuntimeTest(unittest.TestCase):
         configs = ["fast_over_budget", "feasible", "unknown", "slow_feasible"]
         scores = dict(zip(configs, [1., 2., 3., 4.]))
         estimates = {"fast_over_budget": 2000, "feasible": 960, "slow_feasible": 900}
-        primary, fallback = self.cm.select_ub_budgeted_configs(
-            configs, scores, {}, 2, estimates, 1024, 32)
+        primary, fallback = self.cm.select_ub_budgeted_configs(configs, scores, {}, 2, estimates, 1024, 32)
         self.assertEqual(primary, ["feasible", "unknown"])
         self.assertEqual(fallback, ["slow_feasible", "fast_over_budget"])
 
     def test_ub_model_coordinates_require_a_compatible_configuration(self):
-        options = types.SimpleNamespace(enable_dynamic_cv_pipeline=True, vf_merge_level=0,
-                                        multibuffer=True, enable_preload=False, enable_ubuf_saving=False,
+        options = types.SimpleNamespace(enable_dynamic_cv_pipeline=True, vf_merge_level=0, multibuffer=True,
+                                        enable_preload=False, enable_ubuf_saving=False,
                                         multibuffer_mode=(("gm", 1), ("l1", 1), ("l0c", 1), ("ub", 4)),
-                                        buf_slot_num_of_veccore=3, buf_slot_num_of_crosscore=1,
-                                        buf_slot_num_of_gm=1, set_workspace_multibuffer=0)
+                                        buf_slot_num_of_veccore=3, buf_slot_num_of_crosscore=1, buf_slot_num_of_gm=1,
+                                        set_workspace_multibuffer=0)
         self.assertEqual(self.cm.ub_model_coordinates(options), (3, 4))
         options.enable_preload = True
         self.assertIsNone(self.cm.ub_model_coordinates(options))
@@ -94,29 +93,34 @@ class CostmodelRuntimeTest(unittest.TestCase):
     def test_compiler_peak_uses_the_maximum_allocation_and_ignores_unrelated_logs(self):
         peak = self.cm.parse_autotune_ub_peak_bits
         self.assertIsNone(peak("UB size = 8192 bits\n"))
-        self.assertEqual(peak("[AscendNPU IR] Allocated UB size = 8192 bits\n"
-                              "[AscendNPU IR] Allocated UB size = 16384 bits\n"), 16384)
+        self.assertEqual(
+            peak("[AscendNPU IR] Allocated UB size = 8192 bits\n"
+                 "[AscendNPU IR] Allocated UB size = 16384 bits\n"), 16384)
 
     def test_model_pruning_keeps_equivalent_candidates_and_orders_fallback(self):
         configs = ["wide", "fast", "same", "unscored", "slow"]
         primary, fallback = self.cm.select_costmodel_configs(
-            configs, {"wide": 10, "fast": 2, "same": 2, "slow": 30},
-            {"fast": "shared", "same": "shared"}, 1,
+            configs,
+            {"wide": 10, "fast": 2, "same": 2, "slow": 30},
+            {"fast": "shared", "same": "shared"},
+            1,
         )
         self.assertEqual(primary, ["fast", "same"])
         self.assertEqual(fallback, ["wide", "slow", "unscored"])
         self.assertEqual(self.cm.select_costmodel_configs(configs, {}, {}, 0.25), (configs, []))
-        self.assertEqual(self.cm.select_costmodel_configs(configs, {"fast": 2}, {}, 0.25)[0],
-                         ["fast", "wide"])
+        self.assertEqual(self.cm.select_costmodel_configs(configs, {"fast": 2}, {}, 0.25)[0], ["fast", "wide"])
 
     def test_compile_params_include_current_dynamic_cv_and_workspace_flags(self):
-        opts = types.SimpleNamespace(enable_dynamic_cv_pipeline=True, compile_on_910_95=True,
-                                     buf_slot_num_of_veccore=3, set_workspace_multibuffer=2,
-                                     multibuffer=False, tile_mix_cube_loop=None)
-        self.assertEqual(dict(field.split("=") for field in self.cm.costmodel_compile_params(opts).split(",")), {
-            "enable_dynamic_cv_pipeline": "true", "compile_on_910_95": "true",
-            "buf_slot_num_of_veccore": "3", "set_workspace_multibuffer": "2", "multibuffer": "false",
-        })
+        opts = types.SimpleNamespace(enable_dynamic_cv_pipeline=True, compile_on_910_95=True, buf_slot_num_of_veccore=3,
+                                     set_workspace_multibuffer=2, multibuffer=False, tile_mix_cube_loop=None)
+        self.assertEqual(
+            dict(field.split("=") for field in self.cm.costmodel_compile_params(opts).split(",")), {
+                "enable_dynamic_cv_pipeline": "true",
+                "compile_on_910_95": "true",
+                "buf_slot_num_of_veccore": "3",
+                "set_workspace_multibuffer": "2",
+                "multibuffer": "false",
+            })
 
     def test_auto_profiles_match_target_and_explicit_path_overrides(self):
         self.assertTrue(self.cm.resolve_autotune_hardware_config("Ascend910_9362").endswith("ascend_910b.json"))

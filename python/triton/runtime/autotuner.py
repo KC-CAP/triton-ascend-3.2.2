@@ -109,7 +109,7 @@ class Autotuner(KernelInterface):
                     if type(margin) is not int or margin < 0:
                         raise ValueError("costmodel ub_margin_bytes must be a nonnegative integer")
                     if "vf_merge_level" in policy and (type(policy["vf_merge_level"]) is not int
-                                                         or policy["vf_merge_level"] != 0):
+                                                       or policy["vf_merge_level"] != 0):
                         raise ValueError("costmodel vf_merge_level must be 0 when specified")
                 elif ub_options & policy.keys():
                     raise ValueError("costmodel ub_margin_bytes and vf_merge_level require ub_budget_bytes")
@@ -262,9 +262,9 @@ class Autotuner(KernelInterface):
                 def benchmark():
                     bench_start = time.time()
                     timings = self._benchmark_with_costmodel_fallback(
-                        pruned_configs, lambda candidates: {
-                            config: self._bench(*args, config=config, **kwargs) for config in candidates
-                        })
+                        pruned_configs, lambda candidates:
+                        {config: self._bench(*args, config=config, **kwargs)
+                         for config in candidates})
                     bench_end = time.time()
                     self.bench_time = bench_end - bench_start
                     self.cache[key] = builtins.min(timings, key=timings.get)
@@ -328,8 +328,8 @@ class Autotuner(KernelInterface):
             try:
                 backend = make_backend(driver.active.get_current_target())
                 if prune := getattr(backend, "prune_configs_by_costmodel", None):
-                    pruned_configs, self._costmodel_fallback_configs = prune(
-                        self.fn, pruned_configs, self.nargs, kwargs, self.costmodel_options)
+                    pruned_configs, self._costmodel_fallback_configs = prune(self.fn, pruned_configs, self.nargs,
+                                                                             kwargs, self.costmodel_options)
             except Exception as error:
                 warnings.warn(f"Costmodel pruning failed: {error}. Benchmarking all remaining configurations.",
                               RuntimeWarning, stacklevel=2)

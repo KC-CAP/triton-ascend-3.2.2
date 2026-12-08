@@ -351,8 +351,7 @@ parseWorkspaceMultibufferParams(llvm::StringRef compileParamsStr) {
     llvm::StringRef value = kv.second.trim();
     int64_t parsed = 0;
     bool parsedBool = false;
-    if (key == "set_workspace_multibuffer" &&
-        parsePositiveInt(value, parsed)) {
+    if (key == "set_workspace_multibuffer" && parsePositiveInt(value, parsed)) {
       params.requestedSlots = parsed;
       params.present = true;
       params.workspacePresent = true;
@@ -395,16 +394,14 @@ DynamicCVParams parseDynamicCVParams(llvm::StringRef compileParamsStr) {
     if (key == "enable_dynamic_cv_pipeline" && parseBool(value, parsedBool)) {
       params.present = true;
       params.enabled = parsedBool;
-    } else if (key == "dynamic_cv_applied" &&
-               parseBool(value, parsedBool)) {
+    } else if (key == "dynamic_cv_applied" && parseBool(value, parsedBool)) {
       params.compilerStatusPresent = true;
       params.compilerApplied = parsedBool;
     } else if (key == "dynamic_cv_skip_reason" && !value.empty()) {
       params.compilerSkipReason = value.str();
     } else if (key == "dynamic_cv_status_source" && !value.empty()) {
       params.statusSource = value.str();
-    } else if (key == "compile_on_910_95" &&
-               parseBool(value, parsedBool)) {
+    } else if (key == "compile_on_910_95" && parseBool(value, parsedBool)) {
       params.targetSupported = parsedBool;
     } else if (key == "intra_cache_num" && parsePositiveInt(value, parsed)) {
       params.intraCacheCount = parsed;
@@ -412,17 +409,18 @@ DynamicCVParams parseDynamicCVParams(llvm::StringRef compileParamsStr) {
       params.interCacheCount = parsed;
     } else if (key == "load_cache_num" && parsePositiveInt(value, parsed)) {
       params.loadCacheCount = parsed;
-    } else if (key == "buf_slot_num_of_veccore" && parsePositiveInt(value, parsed)) {
+    } else if (key == "buf_slot_num_of_veccore" &&
+               parsePositiveInt(value, parsed)) {
       vecCoreSlots = parsed;
-    } else if (key == "buf_slot_num_of_crosscore" && parsePositiveInt(value, parsed)) {
+    } else if (key == "buf_slot_num_of_crosscore" &&
+               parsePositiveInt(value, parsed)) {
       crossCoreSlots = parsed;
     } else if (key == "buf_slot_num_of_gm" && parsePositiveInt(value, parsed)) {
       gmSlots = parsed;
     } else if (key == "enable_buffer_insert_optimization" &&
                parseBool(value, parsedBool)) {
       params.bufferInsertionOptimization = parsedBool;
-    } else if (key == "enable_ub_refine_opt" &&
-               parseBool(value, parsedBool)) {
+    } else if (key == "enable_ub_refine_opt" && parseBool(value, parsedBool)) {
       params.ubRefine = parsedBool;
     } else if (key == "enable_cube_block_merge" &&
                parseBool(value, parsedBool)) {
@@ -457,7 +455,8 @@ bool isTileMixDagModelEnabled() {
     return true;
   llvm::StringRef value(mode);
   return !(value.equals_insensitive("0") || value.equals_insensitive("off") ||
-           value.equals_insensitive("false") || value.equals_insensitive("none"));
+           value.equals_insensitive("false") ||
+           value.equals_insensitive("none"));
 }
 
 bool isWorkspaceMultibufferModelEnabled() {
@@ -470,7 +469,8 @@ bool isWorkspaceMultibufferModelEnabled() {
     return isTileMixDagModelEnabled();
   llvm::StringRef value(mode);
   return !(value.equals_insensitive("0") || value.equals_insensitive("off") ||
-           value.equals_insensitive("false") || value.equals_insensitive("none"));
+           value.equals_insensitive("false") ||
+           value.equals_insensitive("none"));
 }
 
 int64_t ceilDiv(int64_t value, int64_t divisor) {
@@ -490,7 +490,8 @@ int64_t overflowTransferCycles(int64_t chunkBytes, int64_t targetBytes,
     return 0;
   long double overflowBytes = static_cast<long double>(overflowPerSegment) *
                               static_cast<long double>(segmentCount);
-  long double cycles = overflowBytes * static_cast<long double>(transferCycles) /
+  long double cycles = overflowBytes *
+                       static_cast<long double>(transferCycles) /
                        static_cast<long double>(totalBytes);
   return std::max<int64_t>(0, static_cast<int64_t>(std::ceil(cycles)));
 }
@@ -534,9 +535,9 @@ int64_t getStaticShapedTypeBytes(Type type) {
   return elements * elemBytes;
 }
 
-void updateTopTwoLoads(int64_t bytes, int64_t dtypeBytes,
-                       int64_t &top1Bytes, int64_t &top1DtypeBytes,
-                       int64_t &top2Bytes, int64_t &top2DtypeBytes) {
+void updateTopTwoLoads(int64_t bytes, int64_t dtypeBytes, int64_t &top1Bytes,
+                       int64_t &top1DtypeBytes, int64_t &top2Bytes,
+                       int64_t &top2DtypeBytes) {
   if (bytes <= 0)
     return;
   if (bytes > top1Bytes) {
@@ -552,8 +553,8 @@ void updateTopTwoLoads(int64_t bytes, int64_t dtypeBytes,
   }
 }
 
-TileMixDerivedFeatures inferTileMixDerivedFeatures(
-    const PipelineScheduler &scheduler) {
+TileMixDerivedFeatures
+inferTileMixDerivedFeatures(const PipelineScheduler &scheduler) {
   TileMixDerivedFeatures features;
   int64_t topVectorLoadBytes = 0;
   int64_t topVectorLoadDtypeBytes = 0;
@@ -590,8 +591,7 @@ TileMixDerivedFeatures inferTileMixDerivedFeatures(
 
     if (auto loadOp = dyn_cast<VectorLoadOp>(op.mlirOp)) {
       int64_t bytes = std::max<int64_t>(loadOp.getTransferBytes(), 0);
-      int64_t dtypeBytes =
-          getElementByteWidth(loadOp->getResult(0).getType());
+      int64_t dtypeBytes = getElementByteWidth(loadOp->getResult(0).getType());
       Operation *sourceDef = loadOp.getSource().getDefiningOp();
       if (sourceDef && isa<MatmulOp>(sourceDef)) {
         if (bytes > maxBoundaryBytes) {
@@ -658,25 +658,25 @@ int64_t tileMixExternalSyncDeltaCycles(const TileMixParams &params,
   // transformation. Convert that marginal count to cycles; do not scale the
   // whole roofline by an empirical percentage.
   int64_t deltaOps = params.syncOpsAfter - params.syncOpsBefore;
-  int64_t cyclesPerOp = std::max<int64_t>(
-      0, (config.getSyncOpCycles("set_flag", 1) +
-          config.getSyncOpCycles("wait_flag", 2) + 1) /
-             2);
+  int64_t cyclesPerOp =
+      std::max<int64_t>(0, (config.getSyncOpCycles("set_flag", 1) +
+                            config.getSyncOpCycles("wait_flag", 2) + 1) /
+                               2);
   return deltaOps * cyclesPerOp;
 }
 
 TileMixPath getTileMixPath(HWUnit unit) {
   switch (unit) {
-    case HWUnit::Cube:
-    case HWUnit::CubeMTE2:
-    case HWUnit::FixPipe:
-      return TileMixPath::Cube;
-    case HWUnit::Vector:
-    case HWUnit::VecMTE2:
-    case HWUnit::MTE3:
-      return TileMixPath::Vector;
-    default:
-      return TileMixPath::None;
+  case HWUnit::Cube:
+  case HWUnit::CubeMTE2:
+  case HWUnit::FixPipe:
+    return TileMixPath::Cube;
+  case HWUnit::Vector:
+  case HWUnit::VecMTE2:
+  case HWUnit::MTE3:
+    return TileMixPath::Vector;
+  default:
+    return TileMixPath::None;
   }
 }
 
@@ -692,10 +692,11 @@ struct TileMixSideDecision {
   std::string skipReason = "unknown";
 };
 
-TileMixSideDecision inferTileMixSideFromTTIR(
-    TileMixPath side, int64_t requestedSegments, int64_t pathCycles,
-    int64_t layoutOps, int64_t workspaceBytes,
-    int64_t localBufferBytes, int64_t vectorAlignmentBytes) {
+TileMixSideDecision
+inferTileMixSideFromTTIR(TileMixPath side, int64_t requestedSegments,
+                         int64_t pathCycles, int64_t layoutOps,
+                         int64_t workspaceBytes, int64_t localBufferBytes,
+                         int64_t vectorAlignmentBytes) {
   TileMixSideDecision decision;
   if (requestedSegments <= 1) {
     decision.known = true;
@@ -704,14 +705,14 @@ TileMixSideDecision inferTileMixSideFromTTIR(
   }
   if (pathCycles <= 0) {
     decision.known = true;
-    decision.skipReason = side == TileMixPath::Cube ? "no_cube_path"
-                                                    : "no_vector_path";
+    decision.skipReason =
+        side == TileMixPath::Cube ? "no_cube_path" : "no_vector_path";
     return decision;
   }
   if (layoutOps <= 0) {
     decision.known = true;
-    decision.skipReason = side == TileMixPath::Cube ? "no_cube_copyout"
-                                                    : "no_vector_copyout";
+    decision.skipReason =
+        side == TileMixPath::Cube ? "no_cube_copyout" : "no_vector_copyout";
     return decision;
   }
   if (workspaceBytes <= 0 || localBufferBytes <= 0) {
@@ -788,11 +789,12 @@ bool isDynamicCVSegmentDagModelEnabled() {
     return false;
   llvm::StringRef value(mode);
   return !(value.equals_insensitive("0") || value.equals_insensitive("off") ||
-           value.equals_insensitive("false") || value.equals_insensitive("none"));
+           value.equals_insensitive("false") ||
+           value.equals_insensitive("none"));
 }
 
-WorkspaceMultibufferEvidence inferWorkspaceMultibufferEvidence(
-    const PipelineScheduler &scheduler) {
+WorkspaceMultibufferEvidence
+inferWorkspaceMultibufferEvidence(const PipelineScheduler &scheduler) {
   std::map<int64_t, TransferFamilyEndpoint> cubeLoads;
   std::map<int64_t, TransferFamilyEndpoint> cubeStores;
   std::map<int64_t, TransferFamilyEndpoint> vectorLoads;
@@ -807,7 +809,8 @@ WorkspaceMultibufferEvidence inferWorkspaceMultibufferEvidence(
     if (!familyId || bytes <= 0)
       return;
     auto &endpoint = map[*familyId];
-    endpoint.bytes = endpoint.bytes == 0 ? bytes : std::min(endpoint.bytes, bytes);
+    endpoint.bytes =
+        endpoint.bytes == 0 ? bytes : std::min(endpoint.bytes, bytes);
     endpoint.iterations =
         std::max(endpoint.iterations, std::max<int64_t>(iterations, 1));
     endpoint.endCycle = std::max(endpoint.endCycle, endCycle);
@@ -837,52 +840,51 @@ WorkspaceMultibufferEvidence inferWorkspaceMultibufferEvidence(
   }
 
   WorkspaceMultibufferEvidence evidence;
-  auto addMatchedFamilies = [&evidence](
-                                 const std::map<int64_t, TransferFamilyEndpoint> &producers,
-                                 const std::map<int64_t, TransferFamilyEndpoint> &consumers,
-                                 int64_t producerPathEnd,
-                                 int64_t &directionFamilyCount,
-                                 int64_t &directionIterations,
-                                 int64_t &producerTailCycles) {
-    for (const auto &[familyId, producer] : producers) {
-      auto consumer = consumers.find(familyId);
-      if (consumer == consumers.end())
-        continue;
-      if (producer.bytes <= 0 || consumer->second.bytes <= 0 ||
-          producer.bytes != consumer->second.bytes)
-        continue;
-      ++evidence.familyCount;
-      ++directionFamilyCount;
-      evidence.bytesPerSlot += producer.bytes;
-      int64_t commonIterations =
-          std::min(producer.iterations, consumer->second.iterations);
-      if (evidence.iterationCount == 0)
-        evidence.iterationCount = commonIterations;
-      else
-        evidence.iterationCount =
-            std::min(evidence.iterationCount, commonIterations);
-      if (directionIterations == 0)
-        directionIterations = commonIterations;
-      else
-        directionIterations = std::min(directionIterations, commonIterations);
-      int64_t tail =
-          std::max<int64_t>(0, producerPathEnd - producer.endCycle);
-      if (directionFamilyCount == 1)
-        producerTailCycles = tail;
-      else
-        producerTailCycles = std::min(producerTailCycles, tail);
-    }
-  };
+  auto addMatchedFamilies =
+      [&evidence](const std::map<int64_t, TransferFamilyEndpoint> &producers,
+                  const std::map<int64_t, TransferFamilyEndpoint> &consumers,
+                  int64_t producerPathEnd, int64_t &directionFamilyCount,
+                  int64_t &directionIterations, int64_t &producerTailCycles) {
+        for (const auto &[familyId, producer] : producers) {
+          auto consumer = consumers.find(familyId);
+          if (consumer == consumers.end())
+            continue;
+          if (producer.bytes <= 0 || consumer->second.bytes <= 0 ||
+              producer.bytes != consumer->second.bytes)
+            continue;
+          ++evidence.familyCount;
+          ++directionFamilyCount;
+          evidence.bytesPerSlot += producer.bytes;
+          int64_t commonIterations =
+              std::min(producer.iterations, consumer->second.iterations);
+          if (evidence.iterationCount == 0)
+            evidence.iterationCount = commonIterations;
+          else
+            evidence.iterationCount =
+                std::min(evidence.iterationCount, commonIterations);
+          if (directionIterations == 0)
+            directionIterations = commonIterations;
+          else
+            directionIterations =
+                std::min(directionIterations, commonIterations);
+          int64_t tail =
+              std::max<int64_t>(0, producerPathEnd - producer.endCycle);
+          if (directionFamilyCount == 1)
+            producerTailCycles = tail;
+          else
+            producerTailCycles = std::min(producerTailCycles, tail);
+        }
+      };
   // Direction is part of the family identity: equally sized Cube->Vector and
   // Vector->Cube workspaces have independent version/synchronization state.
-  addMatchedFamilies(
-      cubeStores, vectorLoads, cubePathEndCycle,
-      evidence.cubeToVectorFamilyCount,
-      evidence.cubeToVectorIterations, evidence.cubeProducerTailCycles);
-  addMatchedFamilies(
-      vectorStores, cubeLoads, vectorPathEndCycle,
-      evidence.vectorToCubeFamilyCount,
-      evidence.vectorToCubeIterations, evidence.vectorProducerTailCycles);
+  addMatchedFamilies(cubeStores, vectorLoads, cubePathEndCycle,
+                     evidence.cubeToVectorFamilyCount,
+                     evidence.cubeToVectorIterations,
+                     evidence.cubeProducerTailCycles);
+  addMatchedFamilies(vectorStores, cubeLoads, vectorPathEndCycle,
+                     evidence.vectorToCubeFamilyCount,
+                     evidence.vectorToCubeIterations,
+                     evidence.vectorProducerTailCycles);
   return evidence;
 }
 
@@ -891,10 +893,11 @@ struct BoundedBufferSchedule {
   int64_t producerBlockingCycles = 0;
 };
 
-BoundedBufferSchedule scheduleFiniteWorkspaceBuffer(
-    int64_t producerPathCycles, int64_t consumerPathCycles,
-    int64_t iterationCount, int64_t bufferSlots,
-    int64_t producerTailCycles = 0) {
+BoundedBufferSchedule
+scheduleFiniteWorkspaceBuffer(int64_t producerPathCycles,
+                              int64_t consumerPathCycles,
+                              int64_t iterationCount, int64_t bufferSlots,
+                              int64_t producerTailCycles = 0) {
   BoundedBufferSchedule result;
   if (producerPathCycles <= 0 || consumerPathCycles <= 0 ||
       iterationCount <= 0 || bufferSlots <= 0)
@@ -917,8 +920,7 @@ BoundedBufferSchedule scheduleFiniteWorkspaceBuffer(
   int64_t producerCursor = 0;
   int64_t consumerCursor = 0;
   for (int64_t i = 0; i < iterationCount; ++i) {
-    int64_t slotRelease =
-        i >= bufferSlots ? consumerDone[i - bufferSlots] : 0;
+    int64_t slotRelease = i >= bufferSlots ? consumerDone[i - bufferSlots] : 0;
     int64_t producerStart = std::max(producerCursor, slotRelease);
     result.producerBlockingCycles += producerStart - producerCursor;
     int64_t producerDone =
@@ -935,11 +937,12 @@ BoundedBufferSchedule scheduleFiniteWorkspaceBuffer(
   return result;
 }
 
-WorkspaceMultibufferStats estimateWorkspaceMultibuffer(
-    const WorkspaceMultibufferParams &params,
-    const PipelineScheduler &scheduler, const HardwareConfig &config,
-    int64_t cubePathCycles, int64_t vectorPathCycles,
-    int64_t baseRooflineTotalCycles) {
+WorkspaceMultibufferStats
+estimateWorkspaceMultibuffer(const WorkspaceMultibufferParams &params,
+                             const PipelineScheduler &scheduler,
+                             const HardwareConfig &config,
+                             int64_t cubePathCycles, int64_t vectorPathCycles,
+                             int64_t baseRooflineTotalCycles) {
   WorkspaceMultibufferStats stats;
   if (!params.present || !isWorkspaceMultibufferModelEnabled())
     return stats;
@@ -989,30 +992,30 @@ WorkspaceMultibufferStats estimateWorkspaceMultibuffer(
                             std::max<int64_t>(stats.iterationCount, 1) *
                             stats.syncPairCycles;
 
-    auto accumulateDirection = [&](int64_t familyCount, int64_t iterations,
-                                   int64_t producerCycles,
-                                   int64_t consumerCycles,
-                                   int64_t producerTailCycles) {
-      if (familyCount <= 0 || iterations <= 0)
-        return;
-      BoundedBufferSchedule requested = scheduleFiniteWorkspaceBuffer(
-          producerCycles, consumerCycles, iterations, stats.requestedSlots,
-          producerTailCycles);
-      BoundedBufferSchedule reference = scheduleFiniteWorkspaceBuffer(
-          producerCycles, consumerCycles, iterations, stats.referenceSlots,
-          producerTailCycles);
-      stats.blockingCycles =
-          std::max(stats.blockingCycles, requested.producerBlockingCycles);
-      stats.referenceBlockingCycles = std::max(
-          stats.referenceBlockingCycles, reference.producerBlockingCycles);
-      stats.queueDeltaCycles = std::max(stats.queueDeltaCycles,
-          std::max<int64_t>(0, requested.makespanCycles -
-                                   baseRooflineTotalCycles));
-      stats.referenceQueuePenaltyCycles = std::max(
-          stats.referenceQueuePenaltyCycles,
-          std::max<int64_t>(0, reference.makespanCycles -
-                                   baseRooflineTotalCycles));
-    };
+    auto accumulateDirection =
+        [&](int64_t familyCount, int64_t iterations, int64_t producerCycles,
+            int64_t consumerCycles, int64_t producerTailCycles) {
+          if (familyCount <= 0 || iterations <= 0)
+            return;
+          BoundedBufferSchedule requested = scheduleFiniteWorkspaceBuffer(
+              producerCycles, consumerCycles, iterations, stats.requestedSlots,
+              producerTailCycles);
+          BoundedBufferSchedule reference = scheduleFiniteWorkspaceBuffer(
+              producerCycles, consumerCycles, iterations, stats.referenceSlots,
+              producerTailCycles);
+          stats.blockingCycles =
+              std::max(stats.blockingCycles, requested.producerBlockingCycles);
+          stats.referenceBlockingCycles = std::max(
+              stats.referenceBlockingCycles, reference.producerBlockingCycles);
+          stats.queueDeltaCycles =
+              std::max(stats.queueDeltaCycles,
+                       std::max<int64_t>(0, requested.makespanCycles -
+                                                baseRooflineTotalCycles));
+          stats.referenceQueuePenaltyCycles =
+              std::max(stats.referenceQueuePenaltyCycles,
+                       std::max<int64_t>(0, reference.makespanCycles -
+                                                baseRooflineTotalCycles));
+        };
     accumulateDirection(stats.cubeToVectorFamilyCount,
                         stats.cubeToVectorIterations, cubePathCycles,
                         vectorPathCycles, stats.cubeProducerTailCycles);
@@ -1132,8 +1135,7 @@ buildDynamicCVSegmentGraph(const PipelineScheduler &scheduler) {
       continue;
     }
     int64_t tripCount = std::max<int64_t>(1, op.loopMultiplier);
-    if (currentSegment < 0 ||
-        graph.segments[currentSegment].path != path ||
+    if (currentSegment < 0 || graph.segments[currentSegment].path != path ||
         graph.segments[currentSegment].resource != op.hwUnit ||
         graph.segments[currentSegment].tripCount != tripCount) {
       DynamicCVSegment segment;
@@ -1161,8 +1163,8 @@ buildDynamicCVSegmentGraph(const PipelineScheduler &scheduler) {
       if (sourceIt == opToSegment.end() || sourceIt->second == target.id)
         continue;
       const DynamicCVSegment &source = graph.segments[sourceIt->second];
-      addDynamicCVDataDependency(
-          graph, source.id, target.id, classifyDynamicCVQueue(source, target));
+      addDynamicCVDataDependency(graph, source.id, target.id,
+                                 classifyDynamicCVQueue(source, target));
     }
   }
   // The TTIR-to-model conversion materializes cross-core transfers through
@@ -1191,8 +1193,7 @@ buildDynamicCVSegmentGraph(const PipelineScheduler &scheduler) {
                             const std::map<int64_t, int64_t> &consumers) {
     for (const auto &[familyId, producerSegment] : producers) {
       auto consumer = consumers.find(familyId);
-      if (consumer == consumers.end() ||
-          consumer->second == producerSegment)
+      if (consumer == consumers.end() || consumer->second == producerSegment)
         continue;
       addDynamicCVDataDependency(graph, producerSegment, consumer->second,
                                  DynamicCVQueue::Inter);
@@ -1235,9 +1236,10 @@ DynamicCVSegmentSchedule scheduleDynamicCVSegmentGraph(
         continue;
       DynamicCVExpandedNode node;
       node.path = segment.path;
-      node.resource = serializeVectorTransfers && segment.resource == HWUnit::MTE3
-                          ? HWUnit::VecMTE2
-                          : segment.resource;
+      node.resource =
+          serializeVectorTransfers && segment.resource == HWUnit::MTE3
+              ? HWUnit::VecMTE2
+              : segment.resource;
       node.durationCycles = segment.durationCycles;
       int64_t nodeId = nodes.size();
       nodes.push_back(node);
@@ -1272,11 +1274,11 @@ DynamicCVSegmentSchedule scheduleDynamicCVSegmentGraph(
       int64_t targetNode = nodeForIteration(target.id, iteration);
       auto addDependencies = [&](const std::set<int64_t> &dependencies) {
         for (int64_t sourceId : dependencies) {
-        const DynamicCVSegment &source = graph.segments[sourceId];
-        int64_t sourceNode = nodeForIteration(
-            sourceId, std::min<int64_t>(iteration, source.tripCount - 1));
-        if (sourceNode >= 0 && sourceNode != targetNode)
-          nodes[targetNode].dependencies.insert(sourceNode);
+          const DynamicCVSegment &source = graph.segments[sourceId];
+          int64_t sourceNode = nodeForIteration(
+              sourceId, std::min<int64_t>(iteration, source.tripCount - 1));
+          if (sourceNode >= 0 && sourceNode != targetNode)
+            nodes[targetNode].dependencies.insert(sourceNode);
         }
       };
       addDependencies(target.intraDependencies);
@@ -1303,12 +1305,12 @@ DynamicCVSegmentSchedule scheduleDynamicCVSegmentGraph(
                                 int64_t &edgeCount) {
       for (int64_t producerId : producerIds) {
         const DynamicCVSegment &producer = graph.segments[producerId];
-        for (int64_t iteration = slots;
-             iteration < producer.tripCount; ++iteration) {
+        for (int64_t iteration = slots; iteration < producer.tripCount;
+             ++iteration) {
           int64_t producerNode = nodeForIteration(producerId, iteration);
           int64_t releaseNode = nodeForIteration(
-              consumer.id, std::min<int64_t>(iteration - slots,
-                                             consumer.tripCount - 1));
+              consumer.id,
+              std::min<int64_t>(iteration - slots, consumer.tripCount - 1));
           if (producerNode < 0 || releaseNode < 0 ||
               producerNode == releaseNode)
             continue;
@@ -1333,15 +1335,12 @@ DynamicCVSegmentSchedule scheduleDynamicCVSegmentGraph(
       }
     };
     for (const DynamicCVSegment &consumer : graph.segments) {
-      addCapacityEdges(consumer, consumer.intraDependencies,
-                       cacheDepths.intra, DynamicCVQueue::Intra,
-                       result.intraCapacityEdges);
-      addCapacityEdges(consumer, consumer.interDependencies,
-                       cacheDepths.inter, DynamicCVQueue::Inter,
-                       result.interCapacityEdges);
-      addCapacityEdges(consumer, consumer.loadDependencies,
-                       cacheDepths.load, DynamicCVQueue::Load,
-                       result.loadCapacityEdges);
+      addCapacityEdges(consumer, consumer.intraDependencies, cacheDepths.intra,
+                       DynamicCVQueue::Intra, result.intraCapacityEdges);
+      addCapacityEdges(consumer, consumer.interDependencies, cacheDepths.inter,
+                       DynamicCVQueue::Inter, result.interCapacityEdges);
+      addCapacityEdges(consumer, consumer.loadDependencies, cacheDepths.load,
+                       DynamicCVQueue::Load, result.loadCapacityEdges);
     }
   }
 
@@ -1380,18 +1379,19 @@ DynamicCVSegmentSchedule scheduleDynamicCVSegmentGraph(
       return result;
     endCycles[nodeId] = startCycle + node.durationCycles;
     resourceAvailable[node.resource] = endCycles[nodeId];
-    result.makespanCycles =
-        std::max(result.makespanCycles, endCycles[nodeId]);
+    result.makespanCycles = std::max(result.makespanCycles, endCycles[nodeId]);
   }
   result.valid = true;
   result.nodeCount = nodes.size();
   return result;
 }
 
-DynamicCVStats estimateDynamicCV(
-    const DynamicCVParams &params, const PipelineScheduler &scheduler,
-    const HardwareConfig &config, int64_t cubePathCycles,
-    int64_t vectorPathCycles, int64_t baseRooflineTotalCycles) {
+DynamicCVStats estimateDynamicCV(const DynamicCVParams &params,
+                                 const PipelineScheduler &scheduler,
+                                 const HardwareConfig &config,
+                                 int64_t cubePathCycles,
+                                 int64_t vectorPathCycles,
+                                 int64_t baseRooflineTotalCycles) {
   DynamicCVStats stats;
   if (!params.present)
     return stats;
@@ -1399,9 +1399,8 @@ DynamicCVStats estimateDynamicCV(
   stats.used = true;
   stats.compilerStatusPresent = params.compilerStatusPresent;
   stats.compilerApplied = params.compilerApplied;
-  stats.statusSource = params.compilerStatusPresent
-                           ? "compiler_final"
-                           : params.statusSource;
+  stats.statusSource =
+      params.compilerStatusPresent ? "compiler_final" : params.statusSource;
   stats.intraCacheCount = std::max<int64_t>(1, params.intraCacheCount);
   stats.interCacheCount = std::max<int64_t>(1, params.interCacheCount);
   stats.loadCacheCount = std::max<int64_t>(1, params.loadCacheCount);
@@ -1432,9 +1431,10 @@ DynamicCVStats estimateDynamicCV(
     stats.skipReason = "dynamic_cv_schedule_too_large";
     return stats;
   }
-  const bool serializeVectorTransfers = config.areMutexUnits("vec_mte2", "mte3");
-  DynamicCVSegmentSchedule off =
-      scheduleDynamicCVSegmentGraph(graph, false, {1, 1, 1}, serializeVectorTransfers);
+  const bool serializeVectorTransfers =
+      config.areMutexUnits("vec_mte2", "mte3");
+  DynamicCVSegmentSchedule off = scheduleDynamicCVSegmentGraph(
+      graph, false, {1, 1, 1}, serializeVectorTransfers);
   DynamicCVSegmentSchedule on = scheduleDynamicCVSegmentGraph(
       graph, true,
       {stats.intraCacheCount, stats.interCacheCount, stats.loadCacheCount},
@@ -1460,11 +1460,12 @@ DynamicCVStats estimateDynamicCV(
 
   WorkspaceMultibufferEvidence evidence =
       inferWorkspaceMultibufferEvidence(scheduler);
-  stats.cacheBytes = evidence.bytesPerSlot *
+  stats.cacheBytes =
+      evidence.bytesPerSlot *
       (stats.intraCacheCount + stats.interCacheCount + stats.loadCacheCount);
   stats.syncCycles = stats.crossCoreEdges * stats.iterationCount *
-      (config.getSyncOpCycles("set_flag", 1) +
-       config.getSyncOpCycles("wait_flag", 2));
+                     (config.getSyncOpCycles("set_flag", 1) +
+                      config.getSyncOpCycles("wait_flag", 2));
   stats.controlCycles = on.nodeCount;
   stats.offTotalCycles = stats.offMakespanCycles;
   stats.onTotalCycles =
@@ -1492,11 +1493,12 @@ DynamicCVStats estimateDynamicCV(
   return stats;
 }
 
-TileMixStats estimateTileMix(
-    const TileMixParams &params, const PipelineScheduler &scheduler,
-    const HardwareConfig &config, int64_t cubePathCycles,
-    int64_t vectorPathCycles, int64_t cubeTransferCycles,
-    int64_t vectorTransferCycles, int64_t baseCycles) {
+TileMixStats estimateTileMix(const TileMixParams &params,
+                             const PipelineScheduler &scheduler,
+                             const HardwareConfig &config,
+                             int64_t cubePathCycles, int64_t vectorPathCycles,
+                             int64_t cubeTransferCycles,
+                             int64_t vectorTransferCycles, int64_t baseCycles) {
   TileMixStats stats;
   stats.baseCycles = baseCycles;
   stats.adjustedCycles = baseCycles;
@@ -1585,9 +1587,10 @@ TileMixStats estimateTileMix(
         TileMixPath::Vector, params.vectorLoop, vectorPathCycles,
         stats.vectorLayoutOpCount, stats.vectorWorkspaceBytes, ubBytes,
         vectorAlignment);
-    stats.summarySource = params.summaryPresent
-        ? "ttir_principle_v2_target_trip_after_invalid_summary"
-        : "ttir_principle_v2_target_trip";
+    stats.summarySource =
+        params.summaryPresent
+            ? "ttir_principle_v2_target_trip_after_invalid_summary"
+            : "ttir_principle_v2_target_trip";
     bool hasUnknownRequestedSide =
         (params.cubeLoop > 1 && !cubeDecision.known) ||
         (params.vectorLoop > 1 && !vectorDecision.known);
@@ -1598,8 +1601,7 @@ TileMixStats estimateTileMix(
   // one side disables only that side; no global heuristic benefit is invented.
   auto validatePassDecision = [](TileMixSideDecision &decision,
                                  int64_t pathCycles, int64_t layoutOps,
-                                 int64_t workspaceBytes,
-                                 llvm::StringRef side) {
+                                 int64_t workspaceBytes, llvm::StringRef side) {
     if (!decision.applied)
       return;
     if (decision.segments <= 1 || pathCycles <= 0 || layoutOps <= 0 ||
@@ -1621,7 +1623,8 @@ TileMixStats estimateTileMix(
   stats.cubeSkipReason = cubeDecision.skipReason;
   stats.vectorSkipReason = vectorDecision.skipReason;
   stats.cubeSegmentCount = cubeDecision.applied ? cubeDecision.segments : 1;
-  stats.vectorSegmentCount = vectorDecision.applied ? vectorDecision.segments : 1;
+  stats.vectorSegmentCount =
+      vectorDecision.applied ? vectorDecision.segments : 1;
   stats.cubeTargetBytes = l0cBytes;
   stats.vectorTargetBytes = ubBytes;
   stats.cubeSubtileBytes =
@@ -1635,9 +1638,8 @@ TileMixStats estimateTileMix(
   stats.handoffTargetBytes = minPositiveLocalBytes(l0cBytes, ubBytes);
   stats.intermediateTargetBytes = ubBytes;
 
-  bool anyKnownRequestedSide =
-      (params.cubeLoop > 1 && cubeDecision.known) ||
-      (params.vectorLoop > 1 && vectorDecision.known);
+  bool anyKnownRequestedSide = (params.cubeLoop > 1 && cubeDecision.known) ||
+                               (params.vectorLoop > 1 && vectorDecision.known);
   if (!anyKnownRequestedSide)
     return stats;
 
@@ -1647,22 +1649,25 @@ TileMixStats estimateTileMix(
   // P0-2: every modeled term below is a marginal number of cycles. There is no
   // baseCycles * empirical_ratio relief, no generic loop mismatch penalty, and
   // no reward merely for requesting a larger segment count.
-  int64_t cubeBeforePressure = overflowTransferCycles(
-      stats.cubeWorkspaceBytes, stats.cubeTargetBytes, 1,
-      stats.cubeWorkspaceBytes, cubeTransferCycles);
-  int64_t cubeAfterPressure = cubeApplied
-      ? overflowTransferCycles(stats.cubeSubtileBytes, stats.cubeTargetBytes,
-                               stats.cubeSegmentCount,
-                               stats.cubeWorkspaceBytes, cubeTransferCycles)
-      : cubeBeforePressure;
+  int64_t cubeBeforePressure =
+      overflowTransferCycles(stats.cubeWorkspaceBytes, stats.cubeTargetBytes, 1,
+                             stats.cubeWorkspaceBytes, cubeTransferCycles);
+  int64_t cubeAfterPressure =
+      cubeApplied
+          ? overflowTransferCycles(stats.cubeSubtileBytes,
+                                   stats.cubeTargetBytes,
+                                   stats.cubeSegmentCount,
+                                   stats.cubeWorkspaceBytes, cubeTransferCycles)
+          : cubeBeforePressure;
   int64_t vectorBeforePressure = overflowTransferCycles(
       stats.vectorWorkspaceBytes, stats.vectorTargetBytes, 1,
       stats.vectorWorkspaceBytes, vectorTransferCycles);
-  int64_t vectorAfterPressure = vectorApplied
-      ? overflowTransferCycles(stats.vectorSubtileBytes, stats.vectorTargetBytes,
-                               stats.vectorSegmentCount,
-                               stats.vectorWorkspaceBytes, vectorTransferCycles)
-      : vectorBeforePressure;
+  int64_t vectorAfterPressure =
+      vectorApplied ? overflowTransferCycles(
+                          stats.vectorSubtileBytes, stats.vectorTargetBytes,
+                          stats.vectorSegmentCount, stats.vectorWorkspaceBytes,
+                          vectorTransferCycles)
+                    : vectorBeforePressure;
 
   int64_t cubeDelta = cubeAfterPressure - cubeBeforePressure;
   int64_t vectorDelta = vectorAfterPressure - vectorBeforePressure;
@@ -1674,18 +1679,17 @@ TileMixStats estimateTileMix(
 
   stats.bufferDeltaCycles = cubeDelta + vectorDelta;
   stats.pipelineDeltaCycles = pressureAdjustedCycles - baseCycles;
-  stats.externalSyncDeltaCycles = usingPassSummary
-      ? tileMixExternalSyncDeltaCycles(params, config)
-      : 0;
-  int64_t extraSegments =
-      (cubeApplied ? stats.cubeSegmentCount - 1 : 0) +
-      (vectorApplied ? stats.vectorSegmentCount - 1 : 0);
+  stats.externalSyncDeltaCycles =
+      usingPassSummary ? tileMixExternalSyncDeltaCycles(params, config) : 0;
+  int64_t extraSegments = (cubeApplied ? stats.cubeSegmentCount - 1 : 0) +
+                          (vectorApplied ? stats.vectorSegmentCount - 1 : 0);
   stats.scalarControlDeltaCycles =
       extraSegments * model.loopControlCyclesPerSegment;
   // GM bytes before/after are not yet emitted by the proprietary pass. Unknown
   // terms are zero by fail-closed policy, never inferred as a percentage.
   stats.gmDeltaCycles = 0;
-  stats.workspaceReliefCycles = std::max<int64_t>(0, -stats.pipelineDeltaCycles);
+  stats.workspaceReliefCycles =
+      std::max<int64_t>(0, -stats.pipelineDeltaCycles);
   stats.bufferFitPenaltyCycles = cubeAfterPressure + vectorAfterPressure;
   stats.adjustedCycles = std::max<int64_t>(
       1, baseCycles + stats.gmDeltaCycles + stats.externalSyncDeltaCycles +
@@ -1756,8 +1760,7 @@ struct PipelineAnalysisPass
     TileMixParams tileMixParams = parseTileMixParams(compileParamsStr);
     WorkspaceMultibufferParams workspaceMultibufferParams =
         parseWorkspaceMultibufferParams(compileParamsStr);
-    DynamicCVParams dynamicCVParams =
-        parseDynamicCVParams(compileParamsStr);
+    DynamicCVParams dynamicCVParams = parseDynamicCVParams(compileParamsStr);
 
     // Collect loops and ensure trip counts are set
     SmallVector<scf::ForOp> allLoops;
@@ -1876,7 +1879,8 @@ struct PipelineAnalysisPass
         std::max(hwUnitCycles[HWUnit::Vector], vecTransfer);
 
     // Total: max of paths (Cube and Vector paths overlap)
-    int64_t baseRooflineTotalCycles = std::max(cubePathCycles, vectorPathCycles);
+    int64_t baseRooflineTotalCycles =
+        std::max(cubePathCycles, vectorPathCycles);
     int64_t cubeTransferCycles =
         hwUnitCycles[HWUnit::CubeMTE2] + hwUnitCycles[HWUnit::FixPipe];
     int64_t vectorTransferCycles =
@@ -1884,13 +1888,12 @@ struct PipelineAnalysisPass
     TileMixStats tileMixStats = estimateTileMix(
         tileMixParams, scheduler, config, cubePathCycles, vectorPathCycles,
         cubeTransferCycles, vectorTransferCycles, baseRooflineTotalCycles);
-    bool dynamicCVSegmentDagModelEnabled =
-        isDynamicCVSegmentDagModelEnabled();
+    bool dynamicCVSegmentDagModelEnabled = isDynamicCVSegmentDagModelEnabled();
     DynamicCVStats dynamicCVStats;
     if (dynamicCVSegmentDagModelEnabled) {
-      dynamicCVStats = estimateDynamicCV(
-          dynamicCVParams, scheduler, config, cubePathCycles, vectorPathCycles,
-          baseRooflineTotalCycles);
+      dynamicCVStats =
+          estimateDynamicCV(dynamicCVParams, scheduler, config, cubePathCycles,
+                            vectorPathCycles, baseRooflineTotalCycles);
     } else {
       // Keep enough metadata for diagnostics, but do not build the segment DAG
       // or add any Dynamic-CV/Multibuffer delta in legacy-max mode.
@@ -1902,9 +1905,8 @@ struct PipelineAnalysisPass
       dynamicCVStats.interCacheCount = dynamicCVParams.interCacheCount;
       dynamicCVStats.loadCacheCount = dynamicCVParams.loadCacheCount;
       dynamicCVStats.statusSource = dynamicCVParams.statusSource;
-      dynamicCVStats.skipReason = dynamicCVParams.enabled
-                                      ? "segment_dag_model_disabled"
-                                      : "disabled";
+      dynamicCVStats.skipReason =
+          dynamicCVParams.enabled ? "segment_dag_model_disabled" : "disabled";
     }
     CVFeatureMode cvFeatureMode = CVFeatureMode::Base;
     WorkspaceMultibufferStats workspaceMultibufferStats;
@@ -1937,9 +1939,8 @@ struct PipelineAnalysisPass
     int64_t dynamicCVDeltaCycles =
         dynamicCVStats.eligible ? dynamicCVStats.netDeltaCycles : 0;
     int64_t dynamicCVReferenceDeltaCycles =
-        dynamicCVStats.segmentModelValid
-            ? dynamicCVStats.referenceDeltaCycles
-            : 0;
+        dynamicCVStats.segmentModelValid ? dynamicCVStats.referenceDeltaCycles
+                                         : 0;
     const int64_t adjustedCycles =
         baseRooflineTotalCycles + tileMixDeltaCycles +
         workspaceMultibufferDeltaCycles + dynamicCVReferenceDeltaCycles +
@@ -1966,259 +1967,466 @@ struct PipelineAnalysisPass
     module->setAttr("ascend.base_roofline_cycles",
                     IntegerAttr::get(IntegerType::get(module.getContext(), 64),
                                      baseRooflineTotalCycles));
-    module->setAttr("ascend.cv_feature_mode",
-                    StringAttr::get(module.getContext(),
-                                    cvFeatureModeName(cvFeatureMode)));
+    module->setAttr(
+        "ascend.cv_feature_mode",
+        StringAttr::get(module.getContext(), cvFeatureModeName(cvFeatureMode)));
     if (tileMixStats.used) {
-      module->setAttr("ascend.tile_mix_schedule_model",
-                      StringAttr::get(module.getContext(), "ttir_principle_marginal_cycles_v5_target_trip_peer_model"));
+      module->setAttr(
+          "ascend.tile_mix_schedule_model",
+          StringAttr::get(
+              module.getContext(),
+              "ttir_principle_marginal_cycles_v5_target_trip_peer_model"));
       module->setAttr("ascend.tile_mix_model_valid",
                       BoolAttr::get(module.getContext(), tileMixStats.valid));
-      module->setAttr("ascend.tile_mix_adjustment_applied",
-                      BoolAttr::get(module.getContext(), tileMixStats.adjustmentApplied));
-      module->setAttr("ascend.tile_mix_confidence_percent",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.confidencePercent));
-      module->setAttr("ascend.tile_mix_summary_source",
-                      StringAttr::get(module.getContext(), tileMixStats.summarySource));
-      module->setAttr("ascend.tile_mix_cube_applied",
-                      BoolAttr::get(module.getContext(), tileMixStats.cubeApplied));
-      module->setAttr("ascend.tile_mix_vector_applied",
-                      BoolAttr::get(module.getContext(), tileMixStats.vectorApplied));
-      module->setAttr("ascend.tile_mix_cube_skip_reason",
-                      StringAttr::get(module.getContext(), tileMixStats.cubeSkipReason));
-      module->setAttr("ascend.tile_mix_vector_skip_reason",
-                      StringAttr::get(module.getContext(), tileMixStats.vectorSkipReason));
-      module->setAttr("ascend.tile_mix_adjusted_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.adjustedCycles));
-      module->setAttr("ascend.tile_mix_net_delta_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.netDeltaCycles));
-      module->setAttr("ascend.tile_mix_boundary_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.boundaryCycles));
-      module->setAttr("ascend.tile_mix_balance_penalty_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.balancePenaltyCycles));
-      module->setAttr("ascend.tile_mix_handoff_relief_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.handoffReliefCycles));
-      module->setAttr("ascend.tile_mix_workspace_relief_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.workspaceReliefCycles));
-      module->setAttr("ascend.tile_mix_buffer_fit_penalty_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.bufferFitPenaltyCycles));
-      module->setAttr("ascend.tile_mix_sync_frequency_penalty_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.syncFrequencyPenaltyCycles));
-      module->setAttr("ascend.tile_mix_delta_gm_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.gmDeltaCycles));
-      module->setAttr("ascend.tile_mix_delta_external_sync_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.externalSyncDeltaCycles));
-      module->setAttr("ascend.tile_mix_delta_buffer_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.bufferDeltaCycles));
-      module->setAttr("ascend.tile_mix_delta_pipeline_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.pipelineDeltaCycles));
-      module->setAttr("ascend.tile_mix_delta_scalar_control_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.scalarControlDeltaCycles));
+      module->setAttr(
+          "ascend.tile_mix_adjustment_applied",
+          BoolAttr::get(module.getContext(), tileMixStats.adjustmentApplied));
+      module->setAttr(
+          "ascend.tile_mix_confidence_percent",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.confidencePercent));
+      module->setAttr(
+          "ascend.tile_mix_summary_source",
+          StringAttr::get(module.getContext(), tileMixStats.summarySource));
+      module->setAttr(
+          "ascend.tile_mix_cube_applied",
+          BoolAttr::get(module.getContext(), tileMixStats.cubeApplied));
+      module->setAttr(
+          "ascend.tile_mix_vector_applied",
+          BoolAttr::get(module.getContext(), tileMixStats.vectorApplied));
+      module->setAttr(
+          "ascend.tile_mix_cube_skip_reason",
+          StringAttr::get(module.getContext(), tileMixStats.cubeSkipReason));
+      module->setAttr(
+          "ascend.tile_mix_vector_skip_reason",
+          StringAttr::get(module.getContext(), tileMixStats.vectorSkipReason));
+      module->setAttr(
+          "ascend.tile_mix_adjusted_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.adjustedCycles));
+      module->setAttr(
+          "ascend.tile_mix_net_delta_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.netDeltaCycles));
+      module->setAttr(
+          "ascend.tile_mix_boundary_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.boundaryCycles));
+      module->setAttr(
+          "ascend.tile_mix_balance_penalty_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.balancePenaltyCycles));
+      module->setAttr(
+          "ascend.tile_mix_handoff_relief_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.handoffReliefCycles));
+      module->setAttr(
+          "ascend.tile_mix_workspace_relief_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.workspaceReliefCycles));
+      module->setAttr(
+          "ascend.tile_mix_buffer_fit_penalty_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.bufferFitPenaltyCycles));
+      module->setAttr(
+          "ascend.tile_mix_sync_frequency_penalty_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.syncFrequencyPenaltyCycles));
+      module->setAttr(
+          "ascend.tile_mix_delta_gm_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.gmDeltaCycles));
+      module->setAttr(
+          "ascend.tile_mix_delta_external_sync_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.externalSyncDeltaCycles));
+      module->setAttr(
+          "ascend.tile_mix_delta_buffer_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.bufferDeltaCycles));
+      module->setAttr(
+          "ascend.tile_mix_delta_pipeline_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.pipelineDeltaCycles));
+      module->setAttr(
+          "ascend.tile_mix_delta_scalar_control_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.scalarControlDeltaCycles));
     }
     if (workspaceMultibufferStats.used) {
-      module->setAttr("ascend.workspace_multibuffer_schedule_model",
-                      StringAttr::get(module.getContext(), "ttir_finite_fifo_v1"));
-      module->setAttr("ascend.workspace_multibuffer_model_valid",
-                      BoolAttr::get(module.getContext(), workspaceMultibufferStats.valid));
-      module->setAttr("ascend.workspace_multibuffer_adjustment_applied",
-                      BoolAttr::get(module.getContext(), workspaceMultibufferStats.adjustmentApplied));
-      module->setAttr("ascend.workspace_multibuffer_slots",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.requestedSlots));
-      module->setAttr("ascend.workspace_multibuffer_reference_slots",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.referenceSlots));
-      module->setAttr("ascend.workspace_multibuffer_slot_delta",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.slotDelta));
-      module->setAttr("ascend.workspace_multibuffer_extra_slots",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.extraSlots));
-      module->setAttr("ascend.workspace_multibuffer_family_count",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.workspaceFamilyCount));
-      module->setAttr("ascend.workspace_multibuffer_cube_to_vector_family_count",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.cubeToVectorFamilyCount));
-      module->setAttr("ascend.workspace_multibuffer_vector_to_cube_family_count",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.vectorToCubeFamilyCount));
-      module->setAttr("ascend.workspace_multibuffer_bytes_per_slot",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.workspaceBytesPerSlot));
-      module->setAttr("ascend.workspace_multibuffer_iteration_count",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.iterationCount));
-      module->setAttr("ascend.workspace_multibuffer_cube_to_vector_iterations",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.cubeToVectorIterations));
-      module->setAttr("ascend.workspace_multibuffer_vector_to_cube_iterations",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.vectorToCubeIterations));
-      module->setAttr("ascend.workspace_multibuffer_cube_producer_tail_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.cubeProducerTailCycles));
-      module->setAttr("ascend.workspace_multibuffer_vector_producer_tail_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.vectorProducerTailCycles));
-      module->setAttr("ascend.workspace_multibuffer_sync_pair_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.syncPairCycles));
-      module->setAttr("ascend.workspace_multibuffer_delta_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.syncDeltaCycles));
-      module->setAttr("ascend.workspace_multibuffer_blocking_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.blockingCycles));
-      module->setAttr("ascend.workspace_multibuffer_reference_blocking_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.referenceBlockingCycles));
-      module->setAttr("ascend.workspace_multibuffer_producer_wait_relief_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.producerWaitReliefCycles));
-      module->setAttr("ascend.workspace_multibuffer_reference_queue_penalty_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.referenceQueuePenaltyCycles));
-      module->setAttr("ascend.workspace_multibuffer_overlap_relief_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.overlapReliefCycles));
-      module->setAttr("ascend.workspace_multibuffer_queue_delta_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.queueDeltaCycles));
-      module->setAttr("ascend.workspace_multibuffer_net_delta_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), workspaceMultibufferStats.netDeltaCycles));
+      module->setAttr(
+          "ascend.workspace_multibuffer_schedule_model",
+          StringAttr::get(module.getContext(), "ttir_finite_fifo_v1"));
+      module->setAttr(
+          "ascend.workspace_multibuffer_model_valid",
+          BoolAttr::get(module.getContext(), workspaceMultibufferStats.valid));
+      module->setAttr(
+          "ascend.workspace_multibuffer_adjustment_applied",
+          BoolAttr::get(module.getContext(),
+                        workspaceMultibufferStats.adjustmentApplied));
+      module->setAttr(
+          "ascend.workspace_multibuffer_slots",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.requestedSlots));
+      module->setAttr(
+          "ascend.workspace_multibuffer_reference_slots",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.referenceSlots));
+      module->setAttr(
+          "ascend.workspace_multibuffer_slot_delta",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.slotDelta));
+      module->setAttr(
+          "ascend.workspace_multibuffer_extra_slots",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.extraSlots));
+      module->setAttr(
+          "ascend.workspace_multibuffer_family_count",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.workspaceFamilyCount));
+      module->setAttr(
+          "ascend.workspace_multibuffer_cube_to_vector_family_count",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.cubeToVectorFamilyCount));
+      module->setAttr(
+          "ascend.workspace_multibuffer_vector_to_cube_family_count",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.vectorToCubeFamilyCount));
+      module->setAttr(
+          "ascend.workspace_multibuffer_bytes_per_slot",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.workspaceBytesPerSlot));
+      module->setAttr(
+          "ascend.workspace_multibuffer_iteration_count",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.iterationCount));
+      module->setAttr(
+          "ascend.workspace_multibuffer_cube_to_vector_iterations",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.cubeToVectorIterations));
+      module->setAttr(
+          "ascend.workspace_multibuffer_vector_to_cube_iterations",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.vectorToCubeIterations));
+      module->setAttr(
+          "ascend.workspace_multibuffer_cube_producer_tail_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.cubeProducerTailCycles));
+      module->setAttr(
+          "ascend.workspace_multibuffer_vector_producer_tail_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.vectorProducerTailCycles));
+      module->setAttr(
+          "ascend.workspace_multibuffer_sync_pair_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.syncPairCycles));
+      module->setAttr(
+          "ascend.workspace_multibuffer_delta_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.syncDeltaCycles));
+      module->setAttr(
+          "ascend.workspace_multibuffer_blocking_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.blockingCycles));
+      module->setAttr(
+          "ascend.workspace_multibuffer_reference_blocking_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.referenceBlockingCycles));
+      module->setAttr(
+          "ascend.workspace_multibuffer_producer_wait_relief_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.producerWaitReliefCycles));
+      module->setAttr(
+          "ascend.workspace_multibuffer_reference_queue_penalty_cycles",
+          IntegerAttr::get(
+              IntegerType::get(module.getContext(), 64),
+              workspaceMultibufferStats.referenceQueuePenaltyCycles));
+      module->setAttr(
+          "ascend.workspace_multibuffer_overlap_relief_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.overlapReliefCycles));
+      module->setAttr(
+          "ascend.workspace_multibuffer_queue_delta_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.queueDeltaCycles));
+      module->setAttr(
+          "ascend.workspace_multibuffer_net_delta_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           workspaceMultibufferStats.netDeltaCycles));
       module->setAttr("ascend.workspace_multibuffer_skip_reason",
-                      StringAttr::get(module.getContext(), workspaceMultibufferStats.skipReason));
+                      StringAttr::get(module.getContext(),
+                                      workspaceMultibufferStats.skipReason));
     }
     if (dynamicCVStats.used) {
-      module->setAttr("ascend.dynamic_cv_intra_cache_count",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.intraCacheCount));
-      module->setAttr("ascend.dynamic_cv_inter_cache_count",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.interCacheCount));
-      module->setAttr("ascend.dynamic_cv_load_cache_count",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.loadCacheCount));
+      module->setAttr(
+          "ascend.dynamic_cv_intra_cache_count",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.intraCacheCount));
+      module->setAttr(
+          "ascend.dynamic_cv_inter_cache_count",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.interCacheCount));
+      module->setAttr(
+          "ascend.dynamic_cv_load_cache_count",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.loadCacheCount));
       module->setAttr("ascend.dynamic_cv_schedule_model",
-                      StringAttr::get(
-                          module.getContext(),
-                          dynamicCVSegmentDagModelEnabled
-                              ? "ttir_segment_dag_three_fifo_v3"
-                              : "legacy_roofline_max_v1"));
-      module->setAttr("ascend.dynamic_cv_segment_dag_model_enabled",
-                      BoolAttr::get(module.getContext(),
-                                    dynamicCVSegmentDagModelEnabled));
-      module->setAttr("ascend.dynamic_cv_eligible",
-                      BoolAttr::get(module.getContext(), dynamicCVStats.eligible));
-      module->setAttr("ascend.dynamic_cv_adjustment_applied",
-                      BoolAttr::get(module.getContext(), dynamicCVStats.adjustmentApplied));
-      module->setAttr("ascend.dynamic_cv_work_item_count",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.workItemCount));
-      module->setAttr("ascend.dynamic_cv_segment_count",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.segmentCount));
-      module->setAttr("ascend.dynamic_cv_data_dependency_edges",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.dataDependencyEdges));
-      module->setAttr("ascend.dynamic_cv_segment_order_edges",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.segmentOrderEdges));
-      module->setAttr("ascend.dynamic_cv_cross_core_edges",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.crossCoreEdges));
-      module->setAttr("ascend.dynamic_cv_intra_capacity_edges",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.intraCapacityEdges));
-      module->setAttr("ascend.dynamic_cv_inter_capacity_edges",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.interCapacityEdges));
-      module->setAttr("ascend.dynamic_cv_load_capacity_edges",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.loadCapacityEdges));
-      module->setAttr("ascend.dynamic_cv_intra_blocking_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.intraBlockingCycles));
-      module->setAttr("ascend.dynamic_cv_inter_blocking_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.interBlockingCycles));
-      module->setAttr("ascend.dynamic_cv_load_blocking_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.loadBlockingCycles));
-      module->setAttr("ascend.dynamic_cv_iteration_count",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.iterationCount));
-      module->setAttr("ascend.dynamic_cv_original_makespan_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.originalMakespanCycles));
-      module->setAttr("ascend.dynamic_cv_transformed_makespan_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.transformedMakespanCycles));
-      module->setAttr("ascend.dynamic_cv_off_total_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.offTotalCycles));
-      module->setAttr("ascend.dynamic_cv_on_total_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.onTotalCycles));
-      module->setAttr("ascend.dynamic_cv_reference_delta_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.referenceDeltaCycles));
-      module->setAttr("ascend.dynamic_cv_sync_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.syncCycles));
-      module->setAttr("ascend.dynamic_cv_control_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.controlCycles));
-      module->setAttr("ascend.dynamic_cv_net_delta_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), dynamicCVStats.netDeltaCycles));
-      module->setAttr("ascend.dynamic_cv_skip_reason",
-                      StringAttr::get(module.getContext(), dynamicCVStats.skipReason));
-      module->setAttr("ascend.dynamic_cv_status_source",
-                      StringAttr::get(module.getContext(), dynamicCVStats.statusSource));
-      module->setAttr("ascend.dynamic_cv_compiler_applied",
-                      BoolAttr::get(module.getContext(), dynamicCVStats.compilerApplied));
+                      StringAttr::get(module.getContext(),
+                                      dynamicCVSegmentDagModelEnabled
+                                          ? "ttir_segment_dag_three_fifo_v3"
+                                          : "legacy_roofline_max_v1"));
+      module->setAttr(
+          "ascend.dynamic_cv_segment_dag_model_enabled",
+          BoolAttr::get(module.getContext(), dynamicCVSegmentDagModelEnabled));
+      module->setAttr(
+          "ascend.dynamic_cv_eligible",
+          BoolAttr::get(module.getContext(), dynamicCVStats.eligible));
+      module->setAttr(
+          "ascend.dynamic_cv_adjustment_applied",
+          BoolAttr::get(module.getContext(), dynamicCVStats.adjustmentApplied));
+      module->setAttr(
+          "ascend.dynamic_cv_work_item_count",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.workItemCount));
+      module->setAttr(
+          "ascend.dynamic_cv_segment_count",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.segmentCount));
+      module->setAttr(
+          "ascend.dynamic_cv_data_dependency_edges",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.dataDependencyEdges));
+      module->setAttr(
+          "ascend.dynamic_cv_segment_order_edges",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.segmentOrderEdges));
+      module->setAttr(
+          "ascend.dynamic_cv_cross_core_edges",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.crossCoreEdges));
+      module->setAttr(
+          "ascend.dynamic_cv_intra_capacity_edges",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.intraCapacityEdges));
+      module->setAttr(
+          "ascend.dynamic_cv_inter_capacity_edges",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.interCapacityEdges));
+      module->setAttr(
+          "ascend.dynamic_cv_load_capacity_edges",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.loadCapacityEdges));
+      module->setAttr(
+          "ascend.dynamic_cv_intra_blocking_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.intraBlockingCycles));
+      module->setAttr(
+          "ascend.dynamic_cv_inter_blocking_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.interBlockingCycles));
+      module->setAttr(
+          "ascend.dynamic_cv_load_blocking_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.loadBlockingCycles));
+      module->setAttr(
+          "ascend.dynamic_cv_iteration_count",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.iterationCount));
+      module->setAttr(
+          "ascend.dynamic_cv_original_makespan_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.originalMakespanCycles));
+      module->setAttr(
+          "ascend.dynamic_cv_transformed_makespan_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.transformedMakespanCycles));
+      module->setAttr(
+          "ascend.dynamic_cv_off_total_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.offTotalCycles));
+      module->setAttr(
+          "ascend.dynamic_cv_on_total_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.onTotalCycles));
+      module->setAttr(
+          "ascend.dynamic_cv_reference_delta_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.referenceDeltaCycles));
+      module->setAttr(
+          "ascend.dynamic_cv_sync_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.syncCycles));
+      module->setAttr(
+          "ascend.dynamic_cv_control_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.controlCycles));
+      module->setAttr(
+          "ascend.dynamic_cv_net_delta_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           dynamicCVStats.netDeltaCycles));
+      module->setAttr(
+          "ascend.dynamic_cv_skip_reason",
+          StringAttr::get(module.getContext(), dynamicCVStats.skipReason));
+      module->setAttr(
+          "ascend.dynamic_cv_status_source",
+          StringAttr::get(module.getContext(), dynamicCVStats.statusSource));
+      module->setAttr(
+          "ascend.dynamic_cv_compiler_applied",
+          BoolAttr::get(module.getContext(), dynamicCVStats.compilerApplied));
     }
     if (tileMixStats.used) {
-      module->setAttr("ascend.tile_mix_sync_ops_before",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.syncOpsBefore));
-      module->setAttr("ascend.tile_mix_sync_ops_after",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.syncOpsAfter));
-      module->setAttr("ascend.tile_mix_cube_segments",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.cubeSegmentCount));
-      module->setAttr("ascend.tile_mix_vector_segments",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.vectorSegmentCount));
-      module->setAttr("ascend.tile_mix_cube_loop_trip",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.cubeLoopTrip));
-      module->setAttr("ascend.tile_mix_vector_loop_trip",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.vectorLoopTrip));
-      module->setAttr("ascend.tile_mix_cube_layout_ops",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.cubeLayoutOpCount));
-      module->setAttr("ascend.tile_mix_vector_layout_ops",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.vectorLayoutOpCount));
-      module->setAttr("ascend.tile_mix_cube_workspace_bytes",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.cubeWorkspaceBytes));
-      module->setAttr("ascend.tile_mix_vector_workspace_bytes",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.vectorWorkspaceBytes));
-      module->setAttr("ascend.tile_mix_cube_subtile_bytes",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.cubeSubtileBytes));
-      module->setAttr("ascend.tile_mix_vector_subtile_bytes",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.vectorSubtileBytes));
-      module->setAttr("ascend.tile_mix_cube_target_bytes",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.cubeTargetBytes));
-      module->setAttr("ascend.tile_mix_vector_target_bytes",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.vectorTargetBytes));
+      module->setAttr(
+          "ascend.tile_mix_sync_ops_before",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.syncOpsBefore));
+      module->setAttr(
+          "ascend.tile_mix_sync_ops_after",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.syncOpsAfter));
+      module->setAttr(
+          "ascend.tile_mix_cube_segments",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.cubeSegmentCount));
+      module->setAttr(
+          "ascend.tile_mix_vector_segments",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.vectorSegmentCount));
+      module->setAttr(
+          "ascend.tile_mix_cube_loop_trip",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.cubeLoopTrip));
+      module->setAttr(
+          "ascend.tile_mix_vector_loop_trip",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.vectorLoopTrip));
+      module->setAttr(
+          "ascend.tile_mix_cube_layout_ops",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.cubeLayoutOpCount));
+      module->setAttr(
+          "ascend.tile_mix_vector_layout_ops",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.vectorLayoutOpCount));
+      module->setAttr(
+          "ascend.tile_mix_cube_workspace_bytes",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.cubeWorkspaceBytes));
+      module->setAttr(
+          "ascend.tile_mix_vector_workspace_bytes",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.vectorWorkspaceBytes));
+      module->setAttr(
+          "ascend.tile_mix_cube_subtile_bytes",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.cubeSubtileBytes));
+      module->setAttr(
+          "ascend.tile_mix_vector_subtile_bytes",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.vectorSubtileBytes));
+      module->setAttr(
+          "ascend.tile_mix_cube_target_bytes",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.cubeTargetBytes));
+      module->setAttr(
+          "ascend.tile_mix_vector_target_bytes",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.vectorTargetBytes));
       if (tileMixStats.inferredTileM > 0) {
-        module->setAttr("ascend.tile_mix_block_m",
-                        IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.inferredTileM));
-        module->setAttr("ascend.tile_mix_inferred_block_m",
-                        IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.inferredTileM));
+        module->setAttr(
+            "ascend.tile_mix_block_m",
+            IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                             tileMixStats.inferredTileM));
+        module->setAttr(
+            "ascend.tile_mix_inferred_block_m",
+            IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                             tileMixStats.inferredTileM));
       }
       if (tileMixStats.inferredTileN > 0) {
-        module->setAttr("ascend.tile_mix_block_n",
-                        IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.inferredTileN));
-        module->setAttr("ascend.tile_mix_inferred_block_n",
-                        IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.inferredTileN));
+        module->setAttr(
+            "ascend.tile_mix_block_n",
+            IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                             tileMixStats.inferredTileN));
+        module->setAttr(
+            "ascend.tile_mix_inferred_block_n",
+            IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                             tileMixStats.inferredTileN));
       }
-      module->setAttr("ascend.tile_mix_tile_shape_source",
-                      StringAttr::get(module.getContext(), tileMixStats.tileShapeSource));
-      module->setAttr("ascend.tile_mix_dtype_source",
-                      StringAttr::get(module.getContext(), tileMixStats.dtypeSource));
-      module->setAttr("ascend.tile_mix_handoff_source",
-                      StringAttr::get(module.getContext(), tileMixStats.handoffSource));
+      module->setAttr(
+          "ascend.tile_mix_tile_shape_source",
+          StringAttr::get(module.getContext(), tileMixStats.tileShapeSource));
+      module->setAttr(
+          "ascend.tile_mix_dtype_source",
+          StringAttr::get(module.getContext(), tileMixStats.dtypeSource));
+      module->setAttr(
+          "ascend.tile_mix_handoff_source",
+          StringAttr::get(module.getContext(), tileMixStats.handoffSource));
       module->setAttr("ascend.tile_mix_intermediate_source",
-                      StringAttr::get(module.getContext(), tileMixStats.intermediateSource));
-      module->setAttr("ascend.tile_mix_handoff_feature_dim",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.handoffFeatureDim));
-      module->setAttr("ascend.tile_mix_handoff_dtype_bytes",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.handoffDtypeBytes));
-      module->setAttr("ascend.tile_mix_handoff_tile_bytes",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.handoffTileBytes));
-      module->setAttr("ascend.tile_mix_handoff_subtile_bytes",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.handoffSubtileBytes));
-      module->setAttr("ascend.tile_mix_handoff_segments",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.handoffSegmentCount));
-      module->setAttr("ascend.tile_mix_handoff_target_bytes",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.handoffTargetBytes));
-      module->setAttr("ascend.tile_mix_handoff_neutral_block_n",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.handoffNeutralBlockN));
-      module->setAttr("ascend.tile_mix_intermediate_tile_bytes",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.intermediateTileBytes));
-      module->setAttr("ascend.tile_mix_intermediate_target_bytes",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.intermediateTargetBytes));
-      module->setAttr("ascend.tile_mix_intermediate_neutral_block_m",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.intermediateNeutralBlockM));
-      module->setAttr("ascend.tile_mix_intermediate_pressure_penalty_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.intermediatePressurePenaltyCycles));
-      module->setAttr("ascend.tile_mix_loop_granularity_relief_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.loopGranularityReliefCycles));
-      module->setAttr("ascend.tile_mix_loop_mismatch_penalty_cycles",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixStats.loopMismatchPenaltyCycles));
+                      StringAttr::get(module.getContext(),
+                                      tileMixStats.intermediateSource));
+      module->setAttr(
+          "ascend.tile_mix_handoff_feature_dim",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.handoffFeatureDim));
+      module->setAttr(
+          "ascend.tile_mix_handoff_dtype_bytes",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.handoffDtypeBytes));
+      module->setAttr(
+          "ascend.tile_mix_handoff_tile_bytes",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.handoffTileBytes));
+      module->setAttr(
+          "ascend.tile_mix_handoff_subtile_bytes",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.handoffSubtileBytes));
+      module->setAttr(
+          "ascend.tile_mix_handoff_segments",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.handoffSegmentCount));
+      module->setAttr(
+          "ascend.tile_mix_handoff_target_bytes",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.handoffTargetBytes));
+      module->setAttr(
+          "ascend.tile_mix_handoff_neutral_block_n",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.handoffNeutralBlockN));
+      module->setAttr(
+          "ascend.tile_mix_intermediate_tile_bytes",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.intermediateTileBytes));
+      module->setAttr(
+          "ascend.tile_mix_intermediate_target_bytes",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.intermediateTargetBytes));
+      module->setAttr(
+          "ascend.tile_mix_intermediate_neutral_block_m",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.intermediateNeutralBlockM));
+      module->setAttr(
+          "ascend.tile_mix_intermediate_pressure_penalty_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.intermediatePressurePenaltyCycles));
+      module->setAttr(
+          "ascend.tile_mix_loop_granularity_relief_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.loopGranularityReliefCycles));
+      module->setAttr(
+          "ascend.tile_mix_loop_mismatch_penalty_cycles",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixStats.loopMismatchPenaltyCycles));
     }
     if (tileMixParams.vectorLoop > 0) {
-      module->setAttr("ascend.tile_mix_vector_loop",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixParams.vectorLoop));
+      module->setAttr(
+          "ascend.tile_mix_vector_loop",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixParams.vectorLoop));
     }
     if (tileMixParams.cubeLoop > 0) {
-      module->setAttr("ascend.tile_mix_cube_loop",
-                      IntegerAttr::get(IntegerType::get(module.getContext(), 64), tileMixParams.cubeLoop));
+      module->setAttr(
+          "ascend.tile_mix_cube_loop",
+          IntegerAttr::get(IntegerType::get(module.getContext(), 64),
+                           tileMixParams.cubeLoop));
     }
     // Public summary consumed by the in-process Python costmodel bridge.
     // This must include loop multipliers; otherwise configs with many inner

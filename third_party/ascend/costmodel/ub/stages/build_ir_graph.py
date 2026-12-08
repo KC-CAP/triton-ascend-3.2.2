@@ -241,14 +241,12 @@ def build_ir_graph(text: str) -> IRGraph:
 
         # Only the scf.yield directly in the loop body closes its iter_args.
         # Branch yields live at a deeper brace depth and must not overwrite it.
-        if (loop_stack and line.lstrip().startswith("scf.yield")
-                and brace_depth == loop_stack[-1][0]):
+        if (loop_stack and line.lstrip().startswith("scf.yield") and brace_depth == loop_stack[-1][0]):
             yield_text = line.split("scf.yield", 1)[1]
             if yield_text.lstrip().startswith("{") and "}" in yield_text:
                 yield_text = yield_text.split("}", 1)[1]
             yield_text = yield_text.split(":", 1)[0]
-            loop_builders[loop_stack[-1][2]]["yielded_values"] = tuple(
-                SSA_TOKEN_RE.findall(yield_text))
+            loop_builders[loop_stack[-1][2]]["yielded_values"] = tuple(SSA_TOKEN_RE.findall(yield_text))
         brace_depth += brace_delta
         while loop_stack and brace_depth < loop_stack[-1][0]:
             _threshold, _kind, finished_id = loop_stack.pop()
@@ -300,9 +298,7 @@ def build_ir_graph(text: str) -> IRGraph:
             yielded_values=tuple(data["yielded_values"]),
             core_types=tuple(sorted(data["core_types"])),
             block_ids=tuple(sorted(data["block_ids"])),
-        )
-        for loop_id, data in sorted(loop_builders.items())
-    )
+        ) for loop_id, data in sorted(loop_builders.items()))
 
     return IRGraph(
         lines=tuple(lines),

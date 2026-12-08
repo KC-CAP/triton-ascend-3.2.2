@@ -2150,11 +2150,10 @@ class AutoTilingTuner(Autotuner):
         if self.user_specified_multibuffer_mode is not None:
             key.append(("multibuffer_mode", self.user_specified_multibuffer_mode))
         if "autotune_ub_budget_bytes" in kwargs:
-            key.append(("costmodel_ub", (kwargs["autotune_ub_budget_bytes"],
-                                         self.costmodel_options.get("ub_margin_bytes", 0),
-                                         kwargs.get("autotune_ub_vf_merge_level"),
-                                         str(self.costmodel_options["top_k"]),
-                                         str(self.costmodel_options.get("hardware_config") or ""))))
+            key.append(
+                ("costmodel_ub", (kwargs["autotune_ub_budget_bytes"], self.costmodel_options.get("ub_margin_bytes", 0),
+                                  kwargs.get("autotune_ub_vf_merge_level"), str(self.costmodel_options["top_k"]),
+                                  str(self.costmodel_options.get("hardware_config") or ""))))
 
         key = tuple(key)
         if key not in self.cache:

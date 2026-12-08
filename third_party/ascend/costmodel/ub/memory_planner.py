@@ -86,10 +86,15 @@ def _entries_conflict(first: _ExpandedEntry, second: _ExpandedEntry) -> bool:
 def _live_lower_bound(entries: Sequence[_ExpandedEntry]) -> int:
     points = sorted(
         {point
-         for entry in entries for interval in entry.lifetimes for point in (interval.start, interval.end)})
+         for entry in entries
+         for interval in entry.lifetimes
+         for point in (interval.start, interval.end)})
     return max(
-        (sum(entry.size_bytes for entry in entries if any(interval.start <= point <= interval.end
-                                                          for interval in entry.lifetimes)) for point in points),
+        (sum(entry.size_bytes
+             for entry in entries
+             if any(interval.start <= point <= interval.end
+                    for interval in entry.lifetimes))
+         for point in points),
         default=0,
     )
 
@@ -106,7 +111,8 @@ def _place_entries(entries: Sequence[_ExpandedEntry]) -> tuple[int, tuple[Buffer
         while True:
             offset = _align_up(offset, entry.alignment_bytes)
             collision = next(
-                ((other, other_offset) for other, other_offset in conflicting
+                ((other, other_offset)
+                 for other, other_offset in conflicting
                  if offset < other_offset + other.size_bytes and other_offset < offset + entry.size_bytes),
                 None,
             )

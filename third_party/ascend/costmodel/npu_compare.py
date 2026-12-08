@@ -10,7 +10,6 @@ import re
 from pathlib import Path
 from statistics import median
 
-
 SWITCHES = (
     "ASCEND_COSTMODEL_TILE_MIX_MODEL",
     "ASCEND_COSTMODEL_WORKSPACE_MULTIBUFFER_MODEL",
@@ -106,9 +105,10 @@ def predict(manifest, root):
                 else:
                     rows[key].update(
                         ub_delta_bytes=estimate.total_from_11_bytes,
-                        ub_components_bytes={"dynamic": estimate.dynamic_from_d1_bytes,
-                                             "local_multibuffer": estimate.ordinary_from_m1_bytes,
-                                             "interaction": estimate.interaction_bytes},
+                        ub_components_bytes={
+                            "dynamic": estimate.dynamic_from_d1_bytes, "local_multibuffer":
+                            estimate.ordinary_from_m1_bytes, "interaction": estimate.interaction_bytes
+                        },
                         ub_status=estimate.confidence if estimate.total_from_11_bytes is not None else estimate.reason,
                     )
 
@@ -148,13 +148,15 @@ def predict(manifest, root):
         latency = parse_latency(output)
         diagnostics = dict(line.split(" ", 1) for line in output.splitlines()[1:] if " " in line)
         expected_diagnostics = config.get("expected_diagnostics", {})
-        mismatches = [name for name, expected in expected_diagnostics.items()
-                      if diagnostics.get(name, "").split(" : ", 1)[0].strip('"') != str(expected)]
+        mismatches = [
+            name for name, expected in expected_diagnostics.items()
+            if diagnostics.get(name, "").split(" : ", 1)[0].strip('"') != str(expected)
+        ]
         rows[key].update(
             ttir_sha256=hashlib.sha256(ttir.read_bytes()).hexdigest(),
             body_us=latency if positive(latency) and not mismatches else None,
-            timing_status=("unexpected model diagnostics: " + ", ".join(mismatches) if mismatches
-                           else "ok" if positive(latency) else "native model did not produce a positive time"),
+            timing_status=("unexpected model diagnostics: " + ", ".join(mismatches) if mismatches else
+                           "ok" if positive(latency) else "native model did not produce a positive time"),
             diagnostics=diagnostics,
         )
     return result
@@ -196,9 +198,13 @@ def collect(manifest, manifest_path, adapter_spec, output_dir, rounds, warmup, a
             round_us = []
             for index in range(rounds):
                 elapsed_ms = do_bench_npu(
-                    launch, warmup=warmup, active=active,
+                    launch,
+                    warmup=warmup,
+                    active=active,
                     clear_l2_cache=manifest.get("clear_l2_cache", False),
-                    prof_dir=str(run_dir / f"profile-{index + 1}"), keep_res=True, target_kernel_name=name,
+                    prof_dir=str(run_dir / f"profile-{index + 1}"),
+                    keep_res=True,
+                    target_kernel_name=name,
                 )
                 if not positive(elapsed_ms):
                     raise ValueError("profiler returned an invalid device duration")
@@ -225,9 +231,10 @@ def ub_fields(delta, base, point):
         reference, actual = base.get(source), point.get(source)
         observed = (actual - reference if all(type(v) is int and v >= 0 for v in (reference, actual)) else None)
         fields[f"observed_{prefix}_delta_bytes"] = observed
-        fields[f"ub_{prefix}_delta_error_bytes"] = delta - observed if delta is not None and observed is not None else None
-    fields["estimated_peak_bytes"] = (base["peak_bytes"] + delta
-                                       if fields["observed_peak_delta_bytes"] is not None and delta is not None else None)
+        fields[
+            f"ub_{prefix}_delta_error_bytes"] = delta - observed if delta is not None and observed is not None else None
+    fields["estimated_peak_bytes"] = (base["peak_bytes"] + delta if fields["observed_peak_delta_bytes"] is not None
+                                      and delta is not None else None)
     before, after = base.get("reused"), point.get("reused")
     fields["reuse_regime"] = ("unknown" if before is None or after is None else
                               "changed" if before != after else "reuse" if after else "no_reuse")
@@ -255,8 +262,11 @@ def compare_ranking(configs, policy, predictions, measurements, rows):
     if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or tolerance < 0:
         raise ValueError("ranking.tolerance_pct must be finite and non-negative")
 
-    scores = {key: value["body_us"] for key, value in predictions.items()
-              if key in configs and positive(value.get("body_us"))}
+    scores = {
+        key: value["body_us"]
+        for key, value in predictions.items()
+        if key in configs and positive(value.get("body_us"))
+    }
     ranked = sorted(configs, key=lambda key: scores.get(key, math.inf))
     unresolved = []
     observed = {}
@@ -271,8 +281,10 @@ def compare_ranking(configs, policy, predictions, measurements, rows):
         else:
             unresolved.append(key)
 
-    result = {"ranked_configs": ranked, "scored_configs": len(scores), "tolerance_pct": tolerance,
-              "unresolved_configs": unresolved, "benchmarked_legal_configs": len(observed), "budgets": []}
+    result = {
+        "ranked_configs": ranked, "scored_configs": len(scores), "tolerance_pct": tolerance, "unresolved_configs":
+        unresolved, "benchmarked_legal_configs": len(observed), "budgets": []
+    }
     if unresolved:
         return {**result, "status": "oracle_incomplete"}
     if not scores or not observed:
@@ -288,14 +300,19 @@ def compare_ranking(configs, policy, predictions, measurements, rows):
         chosen_us = observed.get(choice)
         regret = 100 * (chosen_us - oracle_us) / oracle_us if chosen_us is not None else None
         result["budgets"].append({
-            "budget_pct": pct, "k": k, "selected_config": choice, "selected_launch_us": chosen_us,
+            "budget_pct": pct,
+            "k": k,
+            "selected_config": choice,
+            "selected_launch_us": chosen_us,
             "candidate_reduction_pct": 100 * (len(ranked) - k) / len(ranked),
             "exact_hit": chosen_us == oracle_us,
             "within_tolerance": regret is not None and regret <= tolerance,
             "regret_pct": regret,
         })
-    return {**result, "status": "ok", "oracle_best_config": oracle, "oracle_best_launch_us": oracle_us,
-            "oracle_best_model_rank": best_rank}
+    return {
+        **result, "status": "ok", "oracle_best_config": oracle, "oracle_best_launch_us": oracle_us,
+        "oracle_best_model_rank": best_rank
+    }
 
 
 def ub_bytes(value):
@@ -317,12 +334,16 @@ def search_outcome(attempted, observed, oracle_us, baseline_us, tolerance):
     chosen_us = observed.get(choice)
     regret = 100 * (chosen_us - oracle_us) / oracle_us if chosen_us is not None and oracle_us is not None else None
     within_tolerance = (regret is not None and regret <= tolerance) if oracle_us is not None else None
-    return {"attempted_configs": attempted, "selected_config": choice, "selected_launch_us": chosen_us,
-            "gain_vs_feasible_baseline_pct": 100 * (1 - chosen_us / baseline_us)
-            if chosen_us is not None and baseline_us is not None else None,
-            "exact_hit": regret == 0 if oracle_us is not None else None,
-            "within_tolerance": within_tolerance,
-            "regret_pct": regret}
+    return {
+        "attempted_configs":
+        attempted, "selected_config":
+        choice, "selected_launch_us":
+        chosen_us, "gain_vs_feasible_baseline_pct":
+        100 * (1 - chosen_us / baseline_us) if chosen_us is not None and baseline_us is not None else None, "exact_hit":
+        regret == 0 if oracle_us is not None else None, "within_tolerance":
+        within_tolerance, "regret_pct":
+        regret
+    }
 
 
 def evaluate_joint_budget(budget, baseline, anchor, ranked, policy, predictions, measurements, rows):
@@ -348,9 +369,10 @@ def evaluate_joint_budget(budget, baseline, anchor, ranked, policy, predictions,
                 observed[key] = row["observed_launch_us"]
             else:
                 unresolved.append(key)
-        points[key] = {"estimated_ub_bytes": estimate if ub_bytes(estimate) else None,
-                       "observed_ub_bytes": peak if ub_bytes(peak) else None,
-                       "model_ub_state": predicted, "observed_ub_state": actual}
+        points[key] = {
+            "estimated_ub_bytes": estimate if ub_bytes(estimate) else None, "observed_ub_bytes":
+            peak if ub_bytes(peak) else None, "model_ub_state": predicted, "observed_ub_state": actual
+        }
 
     within = [key for key in ranked if points[key]["model_ub_state"] == "within_budget"]
     verify = [key for key in ranked if points[key]["model_ub_state"] == "verify"]
@@ -363,25 +385,42 @@ def evaluate_joint_budget(budget, baseline, anchor, ranked, policy, predictions,
         joint = within[:k - len(reserved)] + reserved
         performance_only = ranked[:k]
         trials.append({
-            "budget_pct": pct, "k": k,
+            "budget_pct":
+            pct,
+            "k":
+            k,
             "joint": {
                 **search_outcome(joint, observed, oracle_us, observed.get(baseline), policy["tolerance_pct"]),
-                "verified_configs": reserved,
-                "full_compiles_including_anchor": len(set(joint) | {baseline}),
+                "verified_configs":
+                reserved,
+                "full_compiles_including_anchor":
+                len(set(joint) | {baseline}),
             },
-            "performance_only": search_outcome(performance_only, observed, oracle_us, observed.get(baseline),
-                                               policy["tolerance_pct"]),
+            "performance_only":
+            search_outcome(performance_only, observed, oracle_us, observed.get(baseline), policy["tolerance_pct"]),
         })
     return {
-        "ub_budget_bytes": budget, "points": points,
-        "status": "oracle_incomplete" if unresolved else "ok" if oracle else "no_feasible_candidate",
-        "unresolved_configs": unresolved,
-        "observed_legal_within_budget_count": len(observed),
-        "oracle_best_config": oracle, "oracle_best_launch_us": oracle_us,
+        "ub_budget_bytes":
+        budget,
+        "points":
+        points,
+        "status":
+        "oracle_incomplete" if unresolved else "ok" if oracle else "no_feasible_candidate",
+        "unresolved_configs":
+        unresolved,
+        "observed_legal_within_budget_count":
+        len(observed),
+        "oracle_best_config":
+        oracle,
+        "oracle_best_launch_us":
+        oracle_us,
         "false_accept_configs": [key for key in within if points[key]["observed_ub_state"] == "over_budget"],
-        "false_reject_configs": [key for key in ranked if points[key]["model_ub_state"] == "over_budget"
-                                 and points[key]["observed_ub_state"] == "within_budget"],
-        "search_budgets": trials,
+        "false_reject_configs": [
+            key for key in ranked
+            if points[key]["model_ub_state"] == "over_budget" and points[key]["observed_ub_state"] == "within_budget"
+        ],
+        "search_budgets":
+        trials,
     }
 
 
@@ -400,18 +439,26 @@ def compare_joint_ranking(manifest, predictions, measurements, rows):
     baseline = manifest["baseline"]
     anchor_model, anchor_point = predictions.get(baseline, {}), measurements.get(baseline, {})
     anchor = anchor_point.get("peak_bytes")
-    if (rows[baseline]["measurement_status"] != "ok" or not ub_bytes(anchor)
-            or not anchor_model.get("plan_ir_sha256") or anchor_model.get("ub_delta_bytes") != 0
+    if (rows[baseline]["measurement_status"] != "ok" or not ub_bytes(anchor) or not anchor_model.get("plan_ir_sha256")
+            or anchor_model.get("ub_delta_bytes") != 0
             or not artifact_matches(anchor_model, anchor_point, "plan_ir_sha256")):
         return {"status": "anchor_unavailable", "anchor_config": baseline, "ub_budgets": []}
 
     scores = {key: row["model_body_us"] for key, row in rows.items() if positive(row["model_body_us"])}
     ranked = sorted(rows, key=lambda key: scores.get(key, math.inf))
     return {
-        "status": "ok" if scores else "performance_model_unavailable",
-        "anchor_config": baseline, "anchor_ub_bytes": anchor, "scored_configs": len(scores),
-        "ub_budgets": [evaluate_joint_budget(value, baseline, anchor, ranked, policy, predictions, measurements, rows)
-                       for value in sorted(set(budgets))],
+        "status":
+        "ok" if scores else "performance_model_unavailable",
+        "anchor_config":
+        baseline,
+        "anchor_ub_bytes":
+        anchor,
+        "scored_configs":
+        len(scores),
+        "ub_budgets": [
+            evaluate_joint_budget(value, baseline, anchor, ranked, policy, predictions, measurements, rows)
+            for value in sorted(set(budgets))
+        ],
     }
 
 
@@ -425,7 +472,8 @@ def compare(manifest, predictions, measurements):
     baseline_point = measurements[baseline] if statuses[baseline] == "ok" else {}
     baseline_model = predictions.get(baseline, {})
     baseline_body = baseline_model.get("body_us")
-    baseline_us = profiled_us(baseline_point) if artifact_matches(baseline_model, baseline_point, "ttir_sha256") else None
+    baseline_us = profiled_us(baseline_point) if artifact_matches(baseline_model, baseline_point,
+                                                                  "ttir_sha256") else None
     ub_baseline_matches = artifact_matches(baseline_model, baseline_point, "plan_ir_sha256")
     rows = {}
     comparable = {}
@@ -447,19 +495,29 @@ def compare(manifest, predictions, measurements):
         elif ub["ub_peak_delta_error_bytes"] is not None or ub["ub_no_reuse_delta_error_bytes"] is not None:
             ub_status = "paired"
         row = {
-            "measurement_status": statuses[key],
+            "measurement_status":
+            statuses[key],
             **ub,
-            "ub_comparison_status": ub_status,
-            "model_body_us": body,
-            "observed_launch_us": measured,
-            "latency_error_us": body - measured if absolute else None,
-            "latency_error_pct": 100 * (body / measured - 1) if absolute else None,
-            "model_gain_pct": model_gain,
-            "observed_gain_pct": observed_gain,
-            "gain_error_pp": model_gain - observed_gain if paired else None,
-            "timing_comparison": basis if absolute or paired else "unavailable",
-            "timing_reason": ("ttir_identity_mismatch" if statuses[key] == "ok" and not timing_input_matches
-                              else model.get("timing_status")),
+            "ub_comparison_status":
+            ub_status,
+            "model_body_us":
+            body,
+            "observed_launch_us":
+            measured,
+            "latency_error_us":
+            body - measured if absolute else None,
+            "latency_error_pct":
+            100 * (body / measured - 1) if absolute else None,
+            "model_gain_pct":
+            model_gain,
+            "observed_gain_pct":
+            observed_gain,
+            "gain_error_pp":
+            model_gain - observed_gain if paired else None,
+            "timing_comparison":
+            basis if absolute or paired else "unavailable",
+            "timing_reason": ("ttir_identity_mismatch"
+                              if statuses[key] == "ok" and not timing_input_matches else model.get("timing_status")),
         }
         if absolute:
             comparable[key] = (body, measured)
@@ -469,10 +527,14 @@ def compare(manifest, predictions, measurements):
         model_choice = min(comparable, key=lambda key: comparable[key][0])
         measured_choice = min(comparable, key=lambda key: comparable[key][1])
         regret = 100 * (comparable[model_choice][1] / comparable[measured_choice][1] - 1)
-        winner = {"model_choice": model_choice, "measured_choice": measured_choice, "regret_pct": regret,
-                  "candidates": len(comparable)}
-    result = {"case": manifest["case"], "axis": manifest.get("axis"), "baseline": baseline,
-              "timing_basis": basis, "rows": rows, "winner": winner}
+        winner = {
+            "model_choice": model_choice, "measured_choice": measured_choice, "regret_pct": regret, "candidates":
+            len(comparable)
+        }
+    result = {
+        "case": manifest["case"], "axis": manifest.get("axis"), "baseline": baseline, "timing_basis": basis, "rows":
+        rows, "winner": winner
+    }
     if "ranking" in manifest:
         result["ranking"] = compare_ranking(configs, manifest["ranking"], predictions, measurements, rows)
     if "joint_ranking" in manifest:
@@ -513,10 +575,11 @@ def main():
         elif args.command == "collect":
             if args.rounds < 1 or args.warmup < 0 or args.active < 1:
                 raise ValueError("rounds and active must be positive, and warmup must be non-negative")
-            if args.config and (set(args.config) - set(manifest["configs"]) or len(args.config) != len(set(args.config))):
+            if args.config and (set(args.config) - set(manifest["configs"])
+                                or len(args.config) != len(set(args.config))):
                 raise ValueError("--config requires distinct config IDs present in the manifest")
-            result = collect(manifest, args.manifest, args.adapter, args.output_dir,
-                             args.rounds, args.warmup, args.active, args.config)
+            result = collect(manifest, args.manifest, args.adapter, args.output_dir, args.rounds, args.warmup,
+                             args.active, args.config)
             args.output = args.output_dir / "observations.json"
         else:
             predictions = load_result(args.predictions, manifest_hash)

@@ -214,8 +214,7 @@ def resolve_autotune_hardware_config(target_arch, override=""):
             raise ValueError(f"no Ascend cost model profile for target {target_arch!r}")
         runtime_dir = Path(__file__).resolve().parent
         candidates = [
-            root / "costmodel" / "configs" / filename
-            for root in (runtime_dir.parent, runtime_dir.parent.parent)
+            root / "costmodel" / "configs" / filename for root in (runtime_dir.parent, runtime_dir.parent.parent)
         ]
     for path in candidates:
         if path.is_file():
@@ -229,13 +228,22 @@ def costmodel_compile_params(options):
     # num_stages supplies a local-buffer default. An explicit multibuffer
     # value must win when both are present in the compiler options.
     names = (
-        "enable_dynamic_cv_pipeline", "compile_on_910_95",
-        "buf_slot_num_of_veccore", "buf_slot_num_of_crosscore", "buf_slot_num_of_gm",
-        "enable_buffer_insert_optimization", "enable_ub_refine_opt", "enable_cube_block_merge",
-        "set_workspace_multibuffer", "num_stages", "multibuffer",
+        "enable_dynamic_cv_pipeline",
+        "compile_on_910_95",
+        "buf_slot_num_of_veccore",
+        "buf_slot_num_of_crosscore",
+        "buf_slot_num_of_gm",
+        "enable_buffer_insert_optimization",
+        "enable_ub_refine_opt",
+        "enable_cube_block_merge",
+        "set_workspace_multibuffer",
+        "num_stages",
+        "multibuffer",
         "limit_auto_multi_buffer_only_for_local_buffer",
-        "limit_auto_multi_buffer_of_local_buffer", "limit_auto_multi_buffer_buffer",
-        "tile_mix_cube_loop", "tile_mix_vector_loop",
+        "limit_auto_multi_buffer_of_local_buffer",
+        "limit_auto_multi_buffer_buffer",
+        "tile_mix_cube_loop",
+        "tile_mix_vector_loop",
     )
     params = {name: getattr(options, name, None) for name in names}
     if mode := getattr(options, "multibuffer_mode", None):
@@ -243,8 +251,9 @@ def costmodel_compile_params(options):
         if gm_buffers > 1:
             params["set_workspace_multibuffer"] = gm_buffers
         params["limit_auto_multi_buffer_only_for_local_buffer"] = gm_buffers <= 1
-    return ",".join(f"{key}={str(value).lower() if isinstance(value, bool) else value}"
-                    for key, value in params.items() if value is not None)
+    return ",".join(
+        f"{key}={str(value).lower() if isinstance(value, bool) else value}" for key, value in params.items()
+        if value is not None)
 
 
 def parse_autotune_ub_peak_bits(stdout):
@@ -333,8 +342,11 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardwar
         raise ValueError("TTIR arguments cannot be mapped to launch parameters")
     grid = grid(bound) if callable(grid) else grid
     grid = () if grid is None else tuple(grid)
-    bindings = {f"arg{index}": int(value) if isinstance(value, bool) else value
-                for index, name in enumerate(visible) if isinstance(value := bound[name], (bool, int, float))}
+    bindings = {
+        f"arg{index}": int(value) if isinstance(value, bool) else value
+        for index, name in enumerate(visible)
+        if isinstance(value := bound[name], (bool, int, float))
+    }
     for index, dim in enumerate("xyz"):
         if f"tt.get_program_id {dim}" in ttir:
             bindings[f"pid_{dim}"] = 0
@@ -343,12 +355,15 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardwar
                 raise ValueError(f"launch grid is required for num_programs_{dim}")
             bindings[f"num_programs_{dim}"] = int(grid[index]) if index < len(grid) else 1
     item = {
-        "config": config, "ttir": ttir, "hardware_config": hardware_config,
+        "config": config,
+        "ttir": ttir,
+        "hardware_config": hardware_config,
         "arg_bindings": ",".join(f"{name}={value}" for name, value in bindings.items()),
         "compile_params": costmodel_compile_params(options),
     }
     if use_ub_budget and (coords := ub_model_coordinates(options)) is not None:
-        fixed_options = tuple((name, repr(value)) for name, value in sorted(vars(options).items())
+        fixed_options = tuple((name, repr(value))
+                              for name, value in sorted(vars(options).items())
                               if name not in {"buf_slot_num_of_veccore", "multibuffer_mode"})
         item["ub_group"] = (ttir, item["arg_bindings"], fixed_options)
         item["ub_coordinates"] = coords

@@ -62,11 +62,11 @@ def main():
             }
 
         with (
-            patch.object(costmodel_runtime, "costmodel_bench", record),
-            patch.object(add, "_batch_bench", benchmark),
-            patch.object(add.fn, "run", side_effect=lambda *args, **kwargs: kwargs["BLOCK"]),
+                patch.object(costmodel_runtime, "costmodel_bench", record),
+                patch.object(add, "_batch_bench", benchmark),
+                patch.object(add.fn, "run", side_effect=lambda *args, **kwargs: kwargs["BLOCK"]),
         ):
-            add[lambda meta: (triton.cdiv(meta["n_elements"], meta["BLOCK"]),)](*tensors, 512)
+            add[lambda meta: (triton.cdiv(meta["n_elements"], meta["BLOCK"]), )](*tensors, 512)
         winner = add.best_config.kwargs["BLOCK"]
         expected = [512, 1024, 2048] if primary_failure else [512]
         assert measured == expected, measured

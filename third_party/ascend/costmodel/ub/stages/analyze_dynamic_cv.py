@@ -103,10 +103,7 @@ def _operation_index(graph: IRGraph) -> dict[str, tuple[Operation, ...]]:
     values: dict[str, list[Operation]] = defaultdict(list)
     for operation in graph.operations:
         values[operation.result].append(operation)
-    return {
-        value: tuple(sorted(operations, key=lambda item: item.line_number))
-        for value, operations in values.items()
-    }
+    return {value: tuple(sorted(operations, key=lambda item: item.line_number)) for value, operations in values.items()}
 
 
 def _resolve_before(
@@ -216,28 +213,23 @@ def _analyze_loop_cut(
 ) -> _LoopCutAnalysis:
     blockers: list[str] = []
     if loop.kind != "scf.for":
-        return _LoopCutAnalysis(
-            (), {}, {}, (f"mixed-core loop {loop.loop_id} uses unsupported {loop.kind}",))
+        return _LoopCutAnalysis((), {}, {}, (f"mixed-core loop {loop.loop_id} uses unsupported {loop.kind}", ))
     if len(loop.iter_args) != len(loop.yielded_values):
         return _LoopCutAnalysis(
             (),
             {},
             {},
             (f"loop {loop.loop_id} has {len(loop.iter_args)} iter_args but "
-             f"{len(loop.yielded_values)} yielded values",),
+             f"{len(loop.yielded_values)} yielded values", ),
         )
 
     operations = tuple(
         item for item in graph.operations
-        if item.loop_id == loop.loop_id
-        and item.block_id is not None
-        and item.core_type in {"VECTOR", "CUBE"}
-    )
+        if item.loop_id == loop.loop_id and item.block_id is not None and item.core_type in {"VECTOR", "CUBE"})
     local_lists: dict[str, list[Operation]] = defaultdict(list)
     for operation in operations:
         local_lists[operation.result].append(operation)
-    duplicate_values = tuple(
-        sorted(value for value, items in local_lists.items() if len(items) != 1))
+    duplicate_values = tuple(sorted(value for value, items in local_lists.items() if len(items) != 1))
     if duplicate_values:
         # MLIR permits equal printed SSA spellings in disjoint nested regions.
         # A textual prototype cannot safely join those scopes, so refuse to
@@ -247,7 +239,7 @@ def _analyze_loop_cut(
             {},
             {},
             (f"loop {loop.loop_id} has ambiguous region-local SSA names: "
-             f"{', '.join(duplicate_values)}",),
+             f"{', '.join(duplicate_values)}", ),
         )
     nodes = {value: items[0] for value, items in local_lists.items()}
     local_index = {
@@ -326,8 +318,7 @@ def _analyze_loop_cut(
         next_node = edges[edge_ids[0]].target
         if nodes[next_node].block_id != nodes[current].block_id:
             return None
-        if any(nodes[item].block_id != nodes[current].block_id
-               for item in dependency_nodes(next_node, current)):
+        if any(nodes[item].block_id != nodes[current].block_id for item in dependency_nodes(next_node, current)):
             return None
         return next_node
 
@@ -338,8 +329,7 @@ def _analyze_loop_cut(
     def assign(node: str, block_id: int, cut_index: int) -> None:
         previous = assignments.get(node)
         if previous is not None and previous != block_id:
-            blockers.append(
-                f"loop {loop.loop_id} assigns {node} to both block {previous} and block {block_id}")
+            blockers.append(f"loop {loop.loop_id} assigns {node} to both block {previous} and block {block_id}")
             return
         assignments[node] = block_id
         assignment_causes[node].add(cut_index)
@@ -354,11 +344,9 @@ def _analyze_loop_cut(
             if is_active_end(source, edge.target):
                 active_targets.append((edge.target, edge.value))
         for activate, seed_value in active_targets:
-            origin_size = sum(
-                edges[edge_id].size_bytes
-                for edge_id in incoming.get(activate, ())
-                if nodes[edges[edge_id].source].block_id != nodes[edges[edge_id].target].block_id
-            )
+            origin_size = sum(edges[edge_id].size_bytes
+                              for edge_id in incoming.get(activate, ())
+                              if nodes[edges[edge_id].source].block_id != nodes[edges[edge_id].target].block_id)
             chain = [activate]
             while (next_node := unique_next(chain[-1])) is not None:
                 chain.append(next_node)
@@ -375,18 +363,19 @@ def _analyze_loop_cut(
 
             moved = tuple(chain[:best_count])
             cut_index = len(cuts)
-            cuts.append(_RawCut(
-                loop_id=loop.loop_id,
-                seed_value=seed_value,
-                seed_node=source,
-                target_block=source_op.block_id,
-                activate_node=activate,
-                activate_block=nodes[activate].block_id,
-                origin_bytes=origin_size,
-                selected_bytes=selected_size,
-                chain=tuple(chain),
-                moved=moved,
-            ))
+            cuts.append(
+                _RawCut(
+                    loop_id=loop.loop_id,
+                    seed_value=seed_value,
+                    seed_node=source,
+                    target_block=source_op.block_id,
+                    activate_node=activate,
+                    activate_block=nodes[activate].block_id,
+                    origin_bytes=origin_size,
+                    selected_bytes=selected_size,
+                    chain=tuple(chain),
+                    moved=moved,
+                ))
             for index, node in enumerate(moved):
                 assign(node, source_op.block_id, cut_index)
                 predecessor = source if index == 0 else chain[index - 1]
@@ -397,9 +386,8 @@ def _analyze_loop_cut(
     return _LoopCutAnalysis(
         cuts=tuple(cuts),
         assignments=assignments,
-        assignment_causes={
-            value: frozenset(indexes) for value, indexes in assignment_causes.items()
-        },
+        assignment_causes={value: frozenset(indexes)
+                           for value, indexes in assignment_causes.items()},
         blockers=tuple(blockers),
     )
 
@@ -426,9 +414,7 @@ def analyze_dynamic_cv(graph: IRGraph, profile: CompilerProfile) -> DynamicCVAna
             operations_by_loop[operation.loop_id].append(operation)
 
     family_records: dict[tuple[int, str], dict[str, object]] = {}
-    cuts_by_loop = {
-        loop_id: analysis.cuts for loop_id, analysis in loop_analyses.items()
-    }
+    cuts_by_loop = {loop_id: analysis.cuts for loop_id, analysis in loop_analyses.items()}
     loop_by_id = {loop.loop_id: loop for loop in graph.loops}
 
     # Rebuild direct users cheaply from loop-local Operations.
@@ -460,26 +446,25 @@ def analyze_dynamic_cv(graph: IRGraph, profile: CompilerProfile) -> DynamicCVAna
                     continue
                 source_block = assignments[source]
                 target_block = assignments.get(consumer.result, consumer.block_id)
-                if (source_block == target_block or source_op.core_type != "VECTOR"
-                        or consumer.core_type != "VECTOR"):
+                if (source_block == target_block or source_op.core_type != "VECTOR" or consumer.core_type != "VECTOR"):
                     continue
                 shaped = _shape_and_dtype(source_op)
                 if shaped is None or source_op.name in _NON_ALLOCATING_OPS:
                     continue
-                record = family_records.setdefault((loop_id, source), {
-                    "operation": source_op,
-                    "producer_block": source_block,
-                    "consumer_blocks": set(),
-                    "consumer_values": set(),
-                    "cut_indexes": set(),
-                })
+                record = family_records.setdefault(
+                    (loop_id, source), {
+                        "operation": source_op,
+                        "producer_block": source_block,
+                        "consumer_blocks": set(),
+                        "consumer_values": set(),
+                        "cut_indexes": set(),
+                    })
                 record["consumer_blocks"].add(target_block)
                 record["consumer_values"].add(consumer.result)
                 record["cut_indexes"].update(analysis.assignment_causes.get(source, ()))
 
     families: list[DynamicBufferFamily] = []
-    for (loop_id, value), record in sorted(
-            family_records.items(), key=lambda item: item[1]["operation"].line_number):
+    for (loop_id, value), record in sorted(family_records.items(), key=lambda item: item[1]["operation"].line_number):
         operation = record["operation"]
         shape, dtype = _shape_and_dtype(operation)  # type: ignore[arg-type]
         physical_shape = project_physical_shape(shape, "VECTOR", profile)
@@ -491,34 +476,33 @@ def analyze_dynamic_cv(graph: IRGraph, profile: CompilerProfile) -> DynamicCVAna
         seeds = tuple(sorted({cut.seed_value for cut in selected_cuts}))
         provenance = [
             f"dependency_cut_rule:{DYNAMIC_CUT_RULE_ID}",
-            *(f"seed:{cut.seed_value}:b{cut.target_block}->b{cut.activate_block}"
-              for cut in selected_cuts),
-            *(f"frontier:{cut.origin_bytes}B->{cut.selected_bytes}B"
-              for cut in selected_cuts),
+            *(f"seed:{cut.seed_value}:b{cut.target_block}->b{cut.activate_block}" for cut in selected_cuts),
+            *(f"frontier:{cut.origin_bytes}B->{cut.selected_bytes}B" for cut in selected_cuts),
             f"block_rewrite:{operation.block_id}->{record['producer_block']}",
             f"family:{value}:consumers={sorted(record['consumer_blocks'])}",
         ]
-        families.append(DynamicBufferFamily(
-            origin=value,
-            pattern="ub_usage_min_cut",
-            logical_shape=shape,
-            physical_shape=physical_shape,
-            dtype=dtype,
-            element_bits=element_bits,
-            raw_bytes=raw_bytes,
-            aligned_bytes=align_up(raw_bytes, profile.ub_alignment_bytes),
-            line_number=operation.line_number,
-            loop_depth=operation.loop_depth,
-            producer_block=int(record["producer_block"]),
-            effective_counts=(1, 1, 1, 1),
-            provenance=tuple(provenance),
-            reason=("UBUsageOpt's loop-local weighted dependency graph moves the minimum-frontier "
-                    "prefix to the seed producer block; this shaped VECTOR result is a post-rewrite "
-                    "cross-block dependency consumed by AddMultiBufferInnerScope"),
-            consumer_blocks=tuple(sorted(record["consumer_blocks"])),
-            seed_dependencies=seeds,
-            selection_rule=DYNAMIC_CUT_RULE_ID,
-        ))
+        families.append(
+            DynamicBufferFamily(
+                origin=value,
+                pattern="ub_usage_min_cut",
+                logical_shape=shape,
+                physical_shape=physical_shape,
+                dtype=dtype,
+                element_bits=element_bits,
+                raw_bytes=raw_bytes,
+                aligned_bytes=align_up(raw_bytes, profile.ub_alignment_bytes),
+                line_number=operation.line_number,
+                loop_depth=operation.loop_depth,
+                producer_block=int(record["producer_block"]),
+                effective_counts=(1, 1, 1, 1),
+                provenance=tuple(provenance),
+                reason=("UBUsageOpt's loop-local weighted dependency graph moves the minimum-frontier "
+                        "prefix to the seed producer block; this shaped VECTOR result is a post-rewrite "
+                        "cross-block dependency consumed by AddMultiBufferInnerScope"),
+                consumer_blocks=tuple(sorted(record["consumer_blocks"])),
+                seed_dependencies=seeds,
+                selection_rule=DYNAMIC_CUT_RULE_ID,
+            ))
 
     public_cuts: list[DynamicCut] = []
     for loop_id, loop_cuts in sorted(cuts_by_loop.items()):
@@ -529,23 +513,24 @@ def analyze_dynamic_cv(graph: IRGraph, profile: CompilerProfile) -> DynamicCVAna
             for cut_index in record["cut_indexes"]:
                 family_by_cut[cut_index].append(value)
         for index, cut in enumerate(loop_cuts):
-            public_cuts.append(DynamicCut(
-                loop_id=loop_id,
-                seed_value=cut.seed_value,
-                seed_producer_block=cut.target_block,
-                activate_value=cut.activate_node,
-                activate_block=cut.activate_block,
-                origin_frontier_bytes=cut.origin_bytes,
-                selected_frontier_bytes=cut.selected_bytes,
-                moved_values=cut.moved,
-                family_values=tuple(sorted(family_by_cut[index])),
-                rule=DYNAMIC_CUT_RULE_ID,
-                provenance=(
-                    f"seed_node:{cut.seed_node}",
-                    f"chain:{','.join(cut.chain)}",
-                    f"selected_prefix:{len(cut.moved)}",
-                ),
-            ))
+            public_cuts.append(
+                DynamicCut(
+                    loop_id=loop_id,
+                    seed_value=cut.seed_value,
+                    seed_producer_block=cut.target_block,
+                    activate_value=cut.activate_node,
+                    activate_block=cut.activate_block,
+                    origin_frontier_bytes=cut.origin_bytes,
+                    selected_frontier_bytes=cut.selected_bytes,
+                    moved_values=cut.moved,
+                    family_values=tuple(sorted(family_by_cut[index])),
+                    rule=DYNAMIC_CUT_RULE_ID,
+                    provenance=(
+                        f"seed_node:{cut.seed_node}",
+                        f"chain:{','.join(cut.chain)}",
+                        f"selected_prefix:{len(cut.moved)}",
+                    ),
+                ))
 
     # The compact model deliberately simulates UBUsageOpt only.  Later
     # ComputeBlockOpt passes (BroadcastUBOpt, MergeSameSourceAxis and
@@ -555,23 +540,17 @@ def analyze_dynamic_cv(graph: IRGraph, profile: CompilerProfile) -> DynamicCVAna
     # further.  These conditions are structural, cheap to detect, and must be
     # fail-open until those passes are modeled.  Returning a numerical Delta
     # here would otherwise under- or over-count AddMultiBufferInnerScope allocs.
-    family_operations = {
-        (loop_id, value): record["operation"]
-        for (loop_id, value), record in family_records.items()
-    }
+    family_operations = {(loop_id, value): record["operation"] for (loop_id, value), record in family_records.items()}
     for cut in public_cuts:
         if not cut.family_values:
             continue
         family_frontier = sum(
-            _logical_size_bytes(family_operations[(cut.loop_id, value)])
-            for value in cut.family_values
-        )
+            _logical_size_bytes(family_operations[(cut.loop_id, value)]) for value in cut.family_values)
         if family_frontier != cut.selected_frontier_bytes:
-            blockers.append(
-                f"loop {cut.loop_id} cut {cut.seed_value} selects "
-                f"{cut.selected_frontier_bytes} bytes but exposes "
-                f"{family_frontier} family bytes; downstream compute-block "
-                "rewrite is unsupported")
+            blockers.append(f"loop {cut.loop_id} cut {cut.seed_value} selects "
+                            f"{cut.selected_frontier_bytes} bytes but exposes "
+                            f"{family_frontier} family bytes; downstream compute-block "
+                            "rewrite is unsupported")
 
     family_cuts_by_seed: dict[tuple[int, str], list[DynamicCut]] = defaultdict(list)
     for cut in public_cuts:
@@ -579,9 +558,8 @@ def analyze_dynamic_cv(graph: IRGraph, profile: CompilerProfile) -> DynamicCVAna
             family_cuts_by_seed[(cut.loop_id, cut.seed_value)].append(cut)
     for (loop_id, seed), seed_cuts in family_cuts_by_seed.items():
         if len(seed_cuts) > 1:
-            blockers.append(
-                f"loop {loop_id} seed {seed} produces {len(seed_cuts)} "
-                "independent family cuts; downstream same-source merging is unsupported")
+            blockers.append(f"loop {loop_id} seed {seed} produces {len(seed_cuts)} "
+                            "independent family cuts; downstream same-source merging is unsupported")
 
     for (loop_id, _value), record in family_records.items():
         operations = operations_by_loop[loop_id]
@@ -601,10 +579,9 @@ def analyze_dynamic_cv(graph: IRGraph, profile: CompilerProfile) -> DynamicCVAna
         for consumer_value in record["consumer_values"]:
             fanout = len(direct_user_counts.get(consumer_value, ()))
             if fanout > 2:
-                blockers.append(
-                    f"loop {loop_id} cross-block consumer {consumer_value} "
-                    f"has shaped dependency fanout {fanout}; downstream "
-                    "same-source merging is unsupported")
+                blockers.append(f"loop {loop_id} cross-block consumer {consumer_value} "
+                                f"has shaped dependency fanout {fanout}; downstream "
+                                "same-source merging is unsupported")
 
     eligible_by_parent: dict[Optional[int], list[int]] = defaultdict(list)
     family_loop_ids = {loop_id for loop_id, _value in family_records}
@@ -613,9 +590,8 @@ def analyze_dynamic_cv(graph: IRGraph, profile: CompilerProfile) -> DynamicCVAna
             eligible_by_parent[loop.parent_loop_id].append(loop.loop_id)
     for parent_loop_id, child_loop_ids in eligible_by_parent.items():
         if len(child_loop_ids) > 1:
-            blockers.append(
-                f"parent loop {parent_loop_id} contains {len(child_loop_ids)} "
-                "mixed-core child loops; cross-stage DynamicCV coupling is unsupported")
+            blockers.append(f"parent loop {parent_loop_id} contains {len(child_loop_ids)} "
+                            "mixed-core child loops; cross-stage DynamicCV coupling is unsupported")
 
     summary.update({
         "candidate_loop_count": sum(1 for _ in _eligible_loops(graph)),

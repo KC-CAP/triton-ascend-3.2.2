@@ -31,12 +31,12 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/DialectRegistry.h"
-#include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassInstrumentation.h"
+#include "mlir/Pass/PassManager.h"
 #include "mlir/Support/FileUtilities.h"
-#include "llvm/Support/ToolOutputFile.h"
 #include "mlir/Support/WalkResult.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/ToolOutputFile.h"
 #include <cstdint>
 #include <optional>
 
@@ -179,7 +179,8 @@ void AddDynamicCVPipelinePass::runOnOperation() {
     if (succeeded(result) && !errCode.has_value()) {
       if (!planComputeBlockDump.empty()) {
         if (planSnapshot.empty()) {
-          moduleOp.emitError("DynamicCV completed without a PlanComputeBlock snapshot");
+          moduleOp.emitError(
+              "DynamicCV completed without a PlanComputeBlock snapshot");
           return signalPassFailure();
         }
         std::string error;

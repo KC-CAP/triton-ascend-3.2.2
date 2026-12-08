@@ -99,9 +99,12 @@ def main():
     os.environ["ASCEND_COSTMODEL_DYNAMIC_CV_SEGMENT_DAG_MODEL"] = "1"
     hardware_config = f" hardware-config={args.hardware_config.resolve()}" if args.hardware_config else ""
     scenarios = {
-        "roofline_base": "",
-        "workspace_2": "set_workspace_multibuffer=2,multibuffer=true",
-        "dynamic_cv_off": "enable_dynamic_cv_pipeline=false",
+        "roofline_base":
+        "",
+        "workspace_2":
+        "set_workspace_multibuffer=2,multibuffer=true",
+        "dynamic_cv_off":
+        "enable_dynamic_cv_pipeline=false",
         "dynamic_cv_3":
         "enable_dynamic_cv_pipeline=true,compile_on_910_95=true,"
         "buf_slot_num_of_veccore=3,buf_slot_num_of_crosscore=1,buf_slot_num_of_gm=1",

@@ -35,14 +35,15 @@ def exercise_budget(plan_ir):
 
     @triton.autotune(
         configs=[
-            triton.Config({
-                "BLOCK": 512,
-                "buf_slot_num_of_veccore": d,
-                "buf_slot_num_of_crosscore": 1,
-                "buf_slot_num_of_gm": 1,
-                "enable_preload": False,
-                "multibuffer_mode": {"ub": m, "gm": 1, "l1": 1, "l0c": 1},
-            }, num_stages=None) for d, m in ((3, 4), (2, 2), (1, 1))
+            triton.Config(
+                {
+                    "BLOCK": 512,
+                    "buf_slot_num_of_veccore": d,
+                    "buf_slot_num_of_crosscore": 1,
+                    "buf_slot_num_of_gm": 1,
+                    "enable_preload": False,
+                    "multibuffer_mode": {"ub": m, "gm": 1, "l1": 1, "l0c": 1},
+                }, num_stages=None) for d, m in ((3, 4), (2, 2), (1, 1))
         ],
         key=["n_elements"],
         prune_configs_by={"costmodel": {"top_k": 1, "ub_budget_bytes": 72000, "vf_merge_level": 0}},
@@ -85,23 +86,23 @@ def exercise_budget(plan_ir):
             return SimpleNamespace(d=d, metadata=metadata)
 
         with patch.object(cm, "costmodel_bench", score), patch.object(add.fn, "run", compile_and_run):
-            assert add[(1,)](*tensors, 512).d == expected_winner
+            assert add[(1, )](*tensors, 512).d == expected_winner
             assert measured == expected_measurements, measured
             assert anchors == expected_anchors, anchors
             # An autotune cache hit reuses the verified config without more do_bench calls.
-            assert add[(1,)](*tensors, 512).d == expected_winner
+            assert add[(1, )](*tensors, 512).d == expected_winner
             assert measured == expected_measurements, measured
             assert anchors == expected_anchors, anchors
             if add.cache_results:
                 add.cache.clear()
-                assert add[(1,)](*tensors, 512).d == expected_winner
+                assert add[(1, )](*tensors, 512).d == expected_winner
                 assert measured == expected_measurements, measured
         print(f"Simulated UB budget autotune measured d={measured}; selected d={expected_winner}")
 
     override = triton.runtime.Heuristics(add.fn, add.arg_names, {"autotune_ub_budget_bytes": lambda _: None})
     with patch.object(add, "fn", override):
         try:
-            add[(1,)](*tensors, 512)
+            add[(1, )](*tensors, 512)
         except ValueError as error:
             assert "heuristics cannot set the internal costmodel UB options" in str(error)
         else:

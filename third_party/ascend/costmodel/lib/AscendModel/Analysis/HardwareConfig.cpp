@@ -11,8 +11,8 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cmath>
-#include <limits>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 
 using namespace mlir::ascend;
@@ -1096,13 +1096,13 @@ int HardwareConfig::getVectorWidthElements() const {
 }
 
 int64_t HardwareConfig::getCostModelIntParam(llvm::StringRef name,
-                                            int64_t defaultValue) const {
+                                             int64_t defaultValue) const {
   auto it = costModelParams.find(name);
   return it == costModelParams.end() ? defaultValue : it->second;
 }
 
 int HardwareConfig::getSyncOpCycles(llvm::StringRef name,
-                                   int defaultValue) const {
+                                    int defaultValue) const {
   auto it = syncOpCycles.find(name);
   return it == syncOpCycles.end() ? defaultValue : it->second;
 }

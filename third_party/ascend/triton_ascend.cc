@@ -305,16 +305,17 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
           pm.addPass(mlir::triton::createBubbleUpOperationPass(opts));
         });
 
-  m.def("add_dynamic_cv_pipeline",
-        [](mlir::PassManager &pm, bool compileOn91095,
-           const std::string &planComputeBlockDump) {
-          AddDynamicCVPipelineOptions opts;
-          opts.compileOn91095 = compileOn91095;
-          opts.planComputeBlockDump = planComputeBlockDump;
-          pm.addPass(mlir::triton::createAddDynamicCVPipelinePass(opts));
-        },
-        py::arg("pm"), py::arg("compile_on_910_95"),
-        py::arg("plan_compute_block_dump") = "");
+  m.def(
+      "add_dynamic_cv_pipeline",
+      [](mlir::PassManager &pm, bool compileOn91095,
+         const std::string &planComputeBlockDump) {
+        AddDynamicCVPipelineOptions opts;
+        opts.compileOn91095 = compileOn91095;
+        opts.planComputeBlockDump = planComputeBlockDump;
+        pm.addPass(mlir::triton::createAddDynamicCVPipelinePass(opts));
+      },
+      py::arg("pm"), py::arg("compile_on_910_95"),
+      py::arg("plan_compute_block_dump") = "");
 
   m.def(
       "add_graph_optimize",
@@ -648,19 +649,19 @@ runAscendCostModelInProcess(const std::string &mlirText,
   os.precision(3);
   os << "Estimated Time: " << timeUs << " us\n";
   if (!opts.compileParams.empty()) {
-    for (auto name : {"ascend.scheduled_cycles", "ascend.base_roofline_cycles",
-                      "ascend.cv_feature_mode", "ascend.tile_mix_net_delta_cycles",
-                      "ascend.workspace_multibuffer_model_valid",
-                      "ascend.workspace_multibuffer_slots",
-                      "ascend.workspace_multibuffer_family_count",
-                      "ascend.workspace_multibuffer_net_delta_cycles",
-                      "ascend.workspace_multibuffer_skip_reason",
-                      "ascend.dynamic_cv_eligible",
-                      "ascend.dynamic_cv_intra_cache_count",
-                      "ascend.dynamic_cv_inter_cache_count",
-                      "ascend.dynamic_cv_load_cache_count",
-                      "ascend.dynamic_cv_net_delta_cycles",
-                      "ascend.dynamic_cv_skip_reason"}) {
+    for (auto name :
+         {"ascend.scheduled_cycles", "ascend.base_roofline_cycles",
+          "ascend.cv_feature_mode", "ascend.tile_mix_net_delta_cycles",
+          "ascend.workspace_multibuffer_model_valid",
+          "ascend.workspace_multibuffer_slots",
+          "ascend.workspace_multibuffer_family_count",
+          "ascend.workspace_multibuffer_net_delta_cycles",
+          "ascend.workspace_multibuffer_skip_reason",
+          "ascend.dynamic_cv_eligible", "ascend.dynamic_cv_intra_cache_count",
+          "ascend.dynamic_cv_inter_cache_count",
+          "ascend.dynamic_cv_load_cache_count",
+          "ascend.dynamic_cv_net_delta_cycles",
+          "ascend.dynamic_cv_skip_reason"}) {
       if (auto attr = module->getOperation()->getAttr(name)) {
         std::string value;
         llvm::raw_string_ostream stream(value);

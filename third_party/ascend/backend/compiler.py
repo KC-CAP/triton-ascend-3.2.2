@@ -674,8 +674,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True, plan_compute_block_dum
         _adjust_metadata_by_module_result(mod, metadata, opt, enable_mixed_cv=enable_mixed_cv,
                                           disable_auto_inject_block_sync=disable_auto_inject_block_sync,
                                           set_workspace_multibuffer=set_workspace_multibuffer)
-        if (capture_ub_plan and metadata["enable_dynamic_cv_pipeline"]
-                and Path(plan_compute_block_dump).is_file()):
+        if (capture_ub_plan and metadata["enable_dynamic_cv_pipeline"] and Path(plan_compute_block_dump).is_file()):
             metadata["autotune_ub_plan_ir"] = Path(plan_compute_block_dump).read_text(encoding="utf-8")
         _export_program_grid_metadata(mod, metadata)
         if "block_batching" in metadata:

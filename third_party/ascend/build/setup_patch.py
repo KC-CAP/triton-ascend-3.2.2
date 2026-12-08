@@ -654,7 +654,8 @@ def patch_module(mod):
 
     def get_package_dirs():
         yield from _orig_get_package_dirs()
-        yield ("triton.backends.ascend.costmodel.configs", os.path.join("third_party", "ascend", "costmodel", "configs"))
+        yield ("triton.backends.ascend.costmodel.configs", os.path.join("third_party", "ascend", "costmodel",
+                                                                        "configs"))
         yield ("triton.backends.ascend.costmodel.ub", os.path.join("third_party", "ascend", "costmodel", "ub"))
         if mod.check_env_flag("TRITON_BUILD_TD", "OFF"):
             yield ("triton_dist",
