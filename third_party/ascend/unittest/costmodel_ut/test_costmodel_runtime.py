@@ -69,6 +69,34 @@ class CostmodelRuntimeTest(unittest.TestCase):
         self.assertAlmostEqual(self.cm.parse_latency("Estimated Time: 3.25 us"), 3.25)
         self.assertEqual(self.cm.parse_latency("noise"), float("inf"))
 
+    def test_ub_budget_prefers_feasible_candidates_and_keeps_fallback(self):
+        configs = ["fast_over_budget", "feasible", "unknown", "slow_feasible"]
+        scores = dict(zip(configs, [1., 2., 3., 4.]))
+        estimates = {"fast_over_budget": 2000, "feasible": 960, "slow_feasible": 900}
+        primary, fallback = self.cm.select_ub_budgeted_configs(
+            configs, scores, {}, 2, estimates, 1024, 32)
+        self.assertEqual(primary, ["feasible", "unknown"])
+        self.assertEqual(fallback, ["slow_feasible", "fast_over_budget"])
+
+    def test_ub_model_coordinates_require_a_compatible_configuration(self):
+        options = types.SimpleNamespace(enable_dynamic_cv_pipeline=True, vf_merge_level=0,
+                                        multibuffer=True, enable_preload=False, enable_ubuf_saving=False,
+                                        multibuffer_mode=(("gm", 1), ("l1", 1), ("l0c", 1), ("ub", 4)),
+                                        buf_slot_num_of_veccore=3, buf_slot_num_of_crosscore=1,
+                                        buf_slot_num_of_gm=1, set_workspace_multibuffer=0)
+        self.assertEqual(self.cm.ub_model_coordinates(options), (3, 4))
+        options.enable_preload = True
+        self.assertIsNone(self.cm.ub_model_coordinates(options))
+        options.enable_preload = False
+        options.vf_merge_level = 1
+        self.assertIsNone(self.cm.ub_model_coordinates(options))
+
+    def test_compiler_peak_uses_the_maximum_allocation_and_ignores_unrelated_logs(self):
+        peak = self.cm.parse_autotune_ub_peak_bits
+        self.assertIsNone(peak("UB size = 8192 bits\n"))
+        self.assertEqual(peak("[AscendNPU IR] Allocated UB size = 8192 bits\n"
+                              "[AscendNPU IR] Allocated UB size = 16384 bits\n"), 16384)
+
     def test_model_pruning_keeps_equivalent_candidates_and_orders_fallback(self):
         configs = ["wide", "fast", "same", "unscored", "slow"]
         primary, fallback = self.cm.select_costmodel_configs(

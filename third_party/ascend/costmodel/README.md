@@ -56,8 +56,62 @@ The final config is selected by the active benchmarker.
 
 For a full-search comparison run the same workload without the costmodel
 policy in a separate process with an isolated compilation cache. Include TTIR
-generation, model scoring and fallback in the tuning wall time. For UB-budgeted
-validation use the handoff runner below.
+generation, model scoring and fallback in the tuning wall time.
+
+## Autotune within a UB budget on A5
+
+For a DynamicCV kernel, include `(1,1)` with each tile's candidate buffer
+counts. This example assumes `BLOCK_M` and `BLOCK_N` are kernel `constexpr`
+parameters. `num_stages=None` allows the explicit `multibuffer_mode`.
+
+```python
+configs = [
+    triton.Config({
+        "BLOCK_M": block_m,
+        "BLOCK_N": block_n,
+        "enable_dynamic_cv_pipeline": True,
+        "enable_preload": False,
+        "buf_slot_num_of_veccore": d,
+        "buf_slot_num_of_crosscore": 1,
+        "buf_slot_num_of_gm": 1,
+        "multibuffer_mode": {"ub": m, "gm": 1, "l1": 1, "l0c": 1},
+    }, num_stages=None)
+    for block_m, block_n in [(64, 128), (128, 64)]
+    for d, m in [(1, 1), (2, 2), (3, 4)]
+]
+
+prune_configs_by = {"costmodel": {
+    "top_k": 0.5,
+    "ub_budget_bytes": 224 * 1024,
+    "ub_margin_bytes": 4 * 1024,
+    "vf_merge_level": 0,
+}}
+```
+
+Pass these to `@triton.autotune`. The A5 UB model uses the compiler peak and
+PlanComputeBlock IR from one existing `(1,1)` candidate for each family with
+the same TTIR, launch bindings and other compiler options. The model adds the
+predicted UB delta for `d=1..3` and `m=1..4` to that measured compiler peak.
+The model profile requires `enable_preload=False` and `vf_merge_level=0`. For
+matching candidates the compiler also disables VF operand substitution to match
+that profile. Other A5 vector or mixed candidates use their normal compilation
+settings and their BiSheng UB reports still enforce the budget.
+
+Within-budget estimates receive priority in the TTIR ranking. A shortlist of
+at least two reserves one slot for candidates whose estimate is missing or
+within the configured margin of the budget, when one is available. Candidates
+with a predicted excess stay available for fallback. TA checks the peak reported
+by BiSheng for every compiled candidate before benchmarking, including fallback.
+A candidate with a missing compiler UB report or a reported peak above budget is ineligible.
+The eligible candidate with the best measured time wins. `top_k=1.0` compiles and
+validates the full search, then measures all eligible candidates.
+Candidates that differ only in ordinary UB multibuffer count can receive the same
+TTIR score. Their UB predictions can still affect which candidates are measured.
+
+For validation, compare shortlist mode with `top_k=1.0` at the same budget and
+compiler settings. Report selection regret against the fastest eligible candidate,
+compiled and measured candidate counts, and end-to-end autotune time including
+baseline compilation. See the handoff runner below.
 
 ## Host-only fused-attention smoke test
 
@@ -69,6 +123,10 @@ python -m third_party.ascend.unittest.costmodel_ut.smoke_fused_attention \
 ```
 
 The command compiles the tutorial to TTIR and TTAdapter, captures the PlanComputeBlock snapshot and writes `model-results.json` with the 12-point UB delta matrix and TTIR timing estimates. An NPU device is optional for these stages. The default timing profile is the main repository's built-in 910B profile. Pass `--hardware-config` to select another profile and treat the timings as estimates under that profile.
+
+To exercise the actual autotune entry point with a host-generated PlanComputeBlock
+snapshot and simulated compiler reports and NPU timings, run
+`python -m third_party.ascend.unittest.costmodel_ut.smoke_ub_budget_autotune`.
 
 See the [UB package](ub/README.md) for direct use with existing PlanComputeBlock IR.
 

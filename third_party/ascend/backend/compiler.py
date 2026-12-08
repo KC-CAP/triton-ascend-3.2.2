@@ -560,6 +560,13 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True, plan_compute_block_dum
     with tempfile.TemporaryDirectory() as tmpdir:
         src_path = os.path.join(tmpdir, "kernel.ttir.mlir")
         dst_path = os.path.join(tmpdir, "kernel.ttadapter.mlir")
+        capture_ub_plan = False
+        if opt.autotune_ub_budget_bytes is not None and not plan_compute_block_dump:
+            from .runtime.costmodel_runtime import ub_model_coordinates
+
+            capture_ub_plan = ub_model_coordinates(opt) == (1, 1)
+            if capture_ub_plan:
+                plan_compute_block_dump = os.path.join(tmpdir, "autotune-ub-plan.mlir")
         if opt.debug:
             Path(src_path).write_text(ttir_code)
         triton_adapter_opt_path = _get_triton_adapter_opt_path()
@@ -667,6 +674,9 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True, plan_compute_block_dum
         _adjust_metadata_by_module_result(mod, metadata, opt, enable_mixed_cv=enable_mixed_cv,
                                           disable_auto_inject_block_sync=disable_auto_inject_block_sync,
                                           set_workspace_multibuffer=set_workspace_multibuffer)
+        if (capture_ub_plan and metadata["enable_dynamic_cv_pipeline"]
+                and Path(plan_compute_block_dump).is_file()):
+            metadata["autotune_ub_plan_ir"] = Path(plan_compute_block_dump).read_text(encoding="utf-8")
         _export_program_grid_metadata(mod, metadata)
         if "block_batching" in metadata:
             metadata["block_batching"]["memory_lowering"] = {
@@ -1075,7 +1085,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             _compile_option_list += ["--enable-debug-info=true"]
         if _enable_msdebug():
             _compile_option_list += ["--enable-debug-variables=true"]
-        if _enable_print_ub_bits():
+        if _enable_print_ub_bits() or opt.autotune_ub_budget_bytes is not None:
             _compile_option_list += ["--enable-print-memory-allocated-size"]
 
         enable_hivm_auto_cv_balance = metadata["enable_hivm_auto_cv_balance"]
@@ -1128,11 +1138,17 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             _compile_option_list += \
                 [f"--enable-mixed-cv={enable_mixed_cv}"]
 
-        enable_dynamic_cv_pipeline = metadata["enable_dynamic_cv_pipeline"]
-        if (enable_dynamic_cv_pipeline == True
-                and _is_a5_target_arch(metadata.get("target_arch", metadata.get("arch", "")))
-                and not metadata.get("disable_vf_operand_substitution", False)):
-            _compile_option_list += [f"--enable-vf-operand-substitution=True"]
+        if (metadata["enable_dynamic_cv_pipeline"] == True
+                and _is_a5_target_arch(metadata.get("target_arch", metadata.get("arch", "")))):
+            use_ub_model_profile = False
+            if opt.autotune_ub_budget_bytes is not None:
+                from .runtime.costmodel_runtime import ub_model_coordinates
+
+                use_ub_model_profile = ub_model_coordinates(opt) is not None
+            if use_ub_model_profile:
+                _compile_option_list += ["--enable-vf-operand-substitution=False"]
+            elif not metadata.get("disable_vf_operand_substitution", False):
+                _compile_option_list += ["--enable-vf-operand-substitution=True"]
 
         enable_flatten = metadata["enable_flatten"]
         if enable_flatten is not None:
@@ -1237,6 +1253,11 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             print(f"[DEBUG] {bin_path} is not found")
             print(f"[DEBUG] Stderr:\n{error_msg}")
             raise subprocess.CalledProcessError(ret.returncode, cmd_list, ret.stdout, ret.stderr)
+
+        if opt.autotune_ub_budget_bytes is not None:
+            from .runtime.costmodel_runtime import enforce_autotune_ub_budget
+
+            metadata["autotune_ub_peak_bits"] = enforce_autotune_ub_budget(stdout_str, opt.autotune_ub_budget_bytes)
 
         if opt.debug:
             _dump_kernel_binary(metadata["hash"], bin_path)
@@ -1571,6 +1592,8 @@ class NPUOptions:
     deprecated_fp8_dtypes: Tuple[str] = ()
     deprecated_fp8_dot_operand_dtypes: Tuple[str] = ()
     vf_merge_level: int = 1
+    autotune_ub_budget_bytes: Optional[int] = None
+    autotune_ub_vf_merge_level: Optional[int] = None
     default_dot_input_precision: str = "ieee"
     allowed_dot_input_precisions: Tuple[str] = ("ieee", "hf32")
     max_num_imprecise_acc_default: int = 0
@@ -1997,6 +2020,13 @@ class AscendBackend(BaseBackend):
                 object.__setattr__(options, "enable_dynamic_cv_pipeline", False)
             elif options.enable_dynamic_cv_pipeline is None:
                 object.__setattr__(options, "enable_dynamic_cv_pipeline", options.compile_on_910_95)
+            if options.autotune_ub_budget_bytes is not None:
+                if not _is_a5_target_arch(self.target.arch) or options.is_pure_simt or options.enable_tla_mode:
+                    raise ValueError("costmodel ub_budget_bytes requires the Ascend A5 Triton vector or mixed pipeline")
+                if options.ir_override or knobs.compilation.override:
+                    raise ValueError("costmodel ub_budget_bytes requires compilation without an IR or binary override")
+                if options.autotune_ub_vf_merge_level is not None:
+                    object.__setattr__(options, "vf_merge_level", options.autotune_ub_vf_merge_level)
             if not internal_options:
                 _normalize_bishengir_simt_optimization_for_context(options, normalized_opts)
                 # Community JIT rejects the legacy launch keyword "stream"
