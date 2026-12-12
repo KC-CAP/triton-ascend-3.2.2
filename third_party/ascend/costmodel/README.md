@@ -49,7 +49,7 @@ model inputs stay together, so this can retain more than the nominal budget.
 An integer `top_k` sets a candidate count. The existing `early_config_prune`
 can be used with this policy. The existing `perf_model` is an alternative scorer.
 
-The runtime selects a shipped profile for recognised 910B and A5/David targets,
+The runtime selects a shipped profile for recognized 910B and A5/David targets,
 or uses `hardware_config` in the policy. A5 starts with the David V100 profile
 as in [TA #1357](https://github.com/triton-lang/triton-ascend/pull/1357). Use a
 profile calibrated for the target when validating ranking accuracy. Scoring
@@ -69,8 +69,8 @@ IR of one compiled anchor per compatible candidate group. No device profile or
 numeric budget is needed for this UB estimate. Groups have the same target,
 TTIR, runtime bindings and other compilation options.
 
-- For the ordinary bufferized pipeline, group stage 1 and stage 2 when these
-  select ordinary auto-multibuffer off and on. Compile the enabled anchor to
+- For the ordinary pipeline with explicit buffers, group stage 1 and stage 2
+  when they switch auto-multibuffer off and on. Compile the enabled anchor to
   obtain the pre-PlanMemory allocation graph and project the disabled candidate
   by removing the extra ordinary buffer copies.
 - For a compatible DynamicCV pipeline, reuse the existing `(1,1)` anchor and
