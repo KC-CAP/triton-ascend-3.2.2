@@ -286,6 +286,19 @@ def ub_model_coordinates(options):
     return None
 
 
+def _target_ub_coordinates(options):
+    if options.ir_override or options.enable_tla_mode or options.is_pure_simt:
+        return None
+    if coordinates := ub_model_coordinates(options):
+        return "dynamic", coordinates, (1, 1), {"buf_slot_num_of_veccore", "multibuffer_mode"}
+    # Outside DynamicCV, these stage values switch ordinary auto-multibuffer
+    # in both vendor command builders. Keep every other option fixed.
+    if (not options.enable_dynamic_cv_pipeline and options.multibuffer and options.multibuffer_mode is None
+            and options.num_stages in (1, 2)):
+        return "ordinary", options.num_stages, 2, {"num_stages"}
+    return None
+
+
 def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardware_config):
     """Run the real launch binder and frontend stages through optimized TTIR."""
     from triton import knobs
@@ -313,8 +326,8 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardwar
         # Match _make_kernel_call, including options applied after Config expansion.
         for name in ("autotune_ub_budget_bytes", "autotune_ub_vf_merge_level"):
             kwargs[name] = runtime_kwargs[name]
-        if "block_batching_factor" not in fn.arg_names:
-            kwargs.setdefault("block_batching_factor", 1)
+    if "block_batching_factor" not in fn.arg_names:
+        kwargs.setdefault("block_batching_factor", 1)
     grid = kwargs.pop("grid", None)
     launch_grid = grid
     kwargs.pop("warmup", None)
@@ -369,6 +382,15 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardwar
         item["ub_coordinates"] = coords
         if coords == (1, 1):
             item["ub_anchor"] = (fn, tuple(named_args.values()), {**kwargs, "grid": launch_grid})
+    elif not use_ub_budget and not knobs.compilation.override and knobs.runtime.add_stages_inspection_hook is None:
+        if family := _target_ub_coordinates(options):
+            strategy, coords, anchor_coords, varied = family
+            fixed_options = tuple(
+                (name, repr(value)) for name, value in sorted(vars(options).items()) if name not in varied)
+            item["target_ub_group"] = (target.arch, strategy, ttir, item["arg_bindings"], fixed_options)
+            item["ub_coordinates"] = coords
+            if coords == anchor_coords:
+                item["ub_anchor"] = (fn, tuple(named_args.values()), {**kwargs, "grid": launch_grid})
     return item
 
 
@@ -459,12 +481,104 @@ def _estimate_ub_groups(groups):
     return estimates
 
 
+def _estimate_target_ub_groups(groups):
+    if not groups:
+        return {}, None
+
+    from ..reuse.context import exact_request_scope
+    from ..ub_probe import capture_ub_probe
+    from ..ub_recovery import parse_ub_overflow
+    try:
+        from ..costmodel.ub import UbCostModel, UnsupportedModelError
+        from ..costmodel.ub.preplan import estimate_preplan_ub, preplan_snapshots, read_ub_hardware
+    except ModuleNotFoundError as error:
+        if error.name not in ("triton.backends.ascend.costmodel", "triton.backends.ascend.costmodel.ub"):
+            raise
+        from third_party.ascend.costmodel.ub import UbCostModel, UnsupportedModelError
+        from third_party.ascend.costmodel.ub.preplan import estimate_preplan_ub, preplan_snapshots, read_ub_hardware
+
+    model = UbCostModel()
+    estimates, limits = {}, set()
+    for (target, strategy, *_), items in groups.items():
+        anchor = next((item["ub_anchor"] for item in items if "ub_anchor" in item), None)
+        if anchor is None or len({item["ub_coordinates"] for item in items}) < 2:
+            continue
+        fn, args, kwargs = anchor
+        kernel = None
+        with exact_request_scope(), capture_ub_probe() as probe:
+            try:
+                kernel = fn.run(*args, warmup=True, **kwargs)
+                if hasattr(kernel, "result"):
+                    kernel = kernel.result()
+            except Exception:
+                # A genuine UB rejection can still supply the first plan IR.
+                # The normal compilation path reports other failures if retried.
+                pass
+        if (result := probe.get("result")) is None:
+            continue
+        stdout = (result.stdout or b"").decode(errors="replace")
+        stderr = (result.stderr or b"").decode(errors="replace")
+        if result.returncode and (not 0 < result.returncode < 128 or parse_ub_overflow(stdout + "\n" + stderr) is None):
+            continue
+        snapshots = list(preplan_snapshots(stdout + "\n" + stderr))
+        if not snapshots:
+            continue
+        try:
+            hardware = read_ub_hardware(snapshots[0], expected_target=target)
+            if strategy == "ordinary":
+                # Skip the earlier tensor/GM planning stage. Use the first
+                # UB snapshot, before any vendor retry can change buffering.
+                ir = next(
+                    (text for text in snapshots if re.search(r"memref\.alloc\([^\n]+#hivm.address_space<ub>", text)),
+                    None)
+                if ir is None:
+                    continue
+                original = estimate_preplan_ub(ir, expected_target=target).estimated_peak_bytes
+                single = estimate_preplan_ub(ir, expected_target=target,
+                                             disable_ordinary_multibuffer=True).estimated_peak_bytes
+                measured = (parse_autotune_ub_peak_bits(stdout) if result.returncode == 0
+                            and "retrying compilation" not in (stdout + stderr).lower() else None)
+                baseline = (measured + 7) // 8 if measured is not None else original
+                values = {1: max(0, baseline + single - original), 2: baseline}
+            else:
+                metadata = getattr(kernel, "metadata", None)
+                plan = getattr(metadata, "autotune_ub_plan_ir", None)
+                measured = parse_autotune_ub_peak_bits(stdout)
+                # The DynamicCV estimator assumes AIV sub-block binding.
+                if (not plan or measured is None or "hivm.hir.get_sub_block_idx" not in snapshots[-1]
+                        or "revert _attn_fwd_mix_aiv" in stderr):
+                    continue
+                prepared = model.prepare(plan)
+                if prepared.ub_alignment_bytes != hardware.alignment_bytes:
+                    continue
+                values = {(row.intra_cache_num, row.multibuffer_num): (measured + 7) // 8 + row.total_from_11_bytes
+                          for row in model.evaluate_all(prepared)
+                          if row.total_from_11_bytes is not None}
+        except UnsupportedModelError as error:
+            _warn_costmodel(f"UB estimate unavailable for {items[0]['config']}: {error}")
+            continue
+        limits.add(hardware.capacity_bytes)
+        estimates.update(
+            (item["config"], values[item["ub_coordinates"]]) for item in items if item["ub_coordinates"] in values)
+    if len(limits) != 1:
+        return {}, None
+    return estimates, next(iter(limits))
+
+
 def prune_configs_by_costmodel(backend, fn, configs, named_args, runtime_kwargs, policy):
     top_k = policy["top_k"]
     keep = math.ceil(len(configs) * top_k) if isinstance(top_k, float) else top_k
     if keep >= len(configs):
         return configs, []
-    profile = resolve_autotune_hardware_config(backend.target.arch, policy.get("hardware_config", ""))
+    configured_profile = policy.get("hardware_config", "")
+    try:
+        profile = resolve_autotune_hardware_config(backend.target.arch, configured_profile)
+    except ValueError:
+        if configured_profile:
+            raise
+        # An unavailable TTIR timing profile does not prevent observing the
+        # compiler's UB capacity or keeping candidates for real compilation.
+        profile = None
     scores, keys, groups = {}, {}, {}
     budget = policy.get("ub_budget_bytes")
     for config in configs:
@@ -472,7 +586,10 @@ def prune_configs_by_costmodel(backend, fn, configs, named_args, runtime_kwargs,
             item = _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, profile)
             if budget is not None and "ub_group" in item:
                 groups.setdefault(item["ub_group"], []).append(item)
-            _, scores[config] = costmodel_bench(item)
+            elif budget is None and "target_ub_group" in item:
+                groups.setdefault(item["target_ub_group"], []).append(item)
+            if profile is not None:
+                _, scores[config] = costmodel_bench(item)
             keys[config] = (item["ttir"], item["arg_bindings"], item["compile_params"])
         except Exception as error:
             _warn_costmodel(f"failed to prepare config {config}: {error}")
@@ -480,4 +597,7 @@ def prune_configs_by_costmodel(backend, fn, configs, named_args, runtime_kwargs,
         estimates = _estimate_ub_groups(groups)
         return select_ub_budgeted_configs(configs, scores, keys, top_k, estimates, budget,
                                           policy.get("ub_margin_bytes", 0))
+    estimates, capacity = _estimate_target_ub_groups(groups)
+    if estimates and capacity is not None:
+        return select_ub_budgeted_configs(configs, scores, keys, top_k, estimates, capacity, 0)
     return select_costmodel_configs(configs, scores, keys, top_k)

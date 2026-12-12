@@ -79,7 +79,7 @@ from triton.backends.ascend.runtime import max_autotune
 
 | 参数 | cube | mix | vector | 默认值 | 有效值 | 说明 |
 |------|:----:|:---:|:------:|--------|--------|------|
-| `num_stages` | ✅ | ✅ | ✅ | `[2]` | `[1, 2]` | pipeline stages 数量 |
+| `num_stages` | ✅ | ✅ | ✅ | 基础 `Config.num_stages` | `[1, 2, 3]` | pipeline stages 数量 |
 | `unit_flag` | ✅ | ✅ | ❌ | `[False]` | 布尔列表 | Cube 搬出相关同步优化项 |
 | `limit_auto_multi_buffer_of_local_buffer` | ✅ | ✅ | ❌ | `["no-l0c"]` | `["no-limit", "no-l0c"]` | 配置 local buffer 自动 multi-buffer 的 scope |
 | `limit_auto_multi_buffer_only_for_local_buffer` | ❌ | ✅ | ❌ | `[False]` | 布尔列表 | 限制自动 multi-buffer 只作用于 local buffer |

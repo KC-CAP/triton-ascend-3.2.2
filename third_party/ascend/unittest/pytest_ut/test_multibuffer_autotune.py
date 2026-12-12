@@ -57,6 +57,7 @@ def tuning(monkeypatch):
         "MixcvAutotuner",
         "VectorAutotuner",
         "get_max_configs",
+        "max_autotune",
         "_normalize_config_hints",
         "_multibuffer_to_num_stages",
         "_DEFAULT_HINT_NUM_STAGES",
@@ -66,6 +67,7 @@ def tuning(monkeypatch):
         "_DEFAULT_COMPILE_MODE",
     }
     _load_definitions(BACKEND / "runtime/autotuner.py", names, namespace)
+    namespace["autotune"] = lambda **options: lambda fn: options
     namespace["_get_constexpr_candidates_from_fn"] = lambda _fn: []
     namespace["get_byte_per_numel"] = lambda _dtype: 4
     tree = ast.parse((BACKEND / "runtime/autotuner.py").read_text())
@@ -142,6 +144,17 @@ def test_multibuffer_max_configs_preserve_explicit_old_values(tuning):
     configs = tuning.get_max_configs(base, kernel_type="mixcv", set_workspace_multibuffer=[2, 4])
     assert {config.kwargs["set_workspace_multibuffer"] for config in configs} == {2, 4}
     assert all(config.kwargs["limit_auto_multi_buffer_of_local_buffer"] == "no-l0c" for config in configs)
+
+
+def test_max_autotune_accepts_tiling_only_configs_and_forwards_ub_policy(tuning):
+    policy = {"costmodel": {"top_k": 0.5, "ub_budget_bytes": 200 * 1024}}
+    configs = [tuning.Config({"BLOCK": 128}), tuning.Config({"BLOCK": 256})]
+    decorated = tuning.max_autotune(configs, ["n"], kernel_type="vector", prune_configs_by=policy)(object())
+
+    assert decorated["prune_configs_by"] is policy
+    assert [config.kwargs["BLOCK"] for config in decorated["configs"]] == [128, 256]
+    assert all(config.all_kwargs()["enable_ubuf_saving"] is True for config in decorated["configs"])
+    assert all(config.num_stages == 3 for config in decorated["configs"])
 
 
 @pytest.mark.parametrize("mode_in_base", [False, True])

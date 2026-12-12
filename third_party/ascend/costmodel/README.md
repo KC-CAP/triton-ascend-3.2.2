@@ -1,6 +1,9 @@
 # Ascend cost models
 
-The TTIR model estimates a candidate kernel's body time. The UB model estimates how buffer counts affect UB usage for an Ascend 950 DynamicCV kernel.
+The TTIR model estimates a candidate kernel's body time. The UB package provides a
+target-driven pre-PlanMemory estimate and a specialized incremental model for
+Ascend 950 DynamicCV. See the [UB models](ub/README.md) for supported inputs and
+validation.
 
 ## TTIR performance
 
@@ -57,6 +60,29 @@ The final config is selected by the active benchmarker.
 For a full-search comparison run the same workload without the costmodel
 policy in a separate process with an isolated compilation cache. Include TTIR
 generation, model scoring and fallback in the tuning wall time.
+
+## Automatic UB capacity in a cost-model shortlist
+
+On an Ascend cost-model shortlist without a software `ub_budget_bytes`
+override, TA can read the effective UB limit and alignment from the compiler
+IR of one compiled anchor per compatible candidate group. No device profile or
+numeric budget is needed for this UB estimate. Groups have the same target,
+TTIR, runtime bindings and other compilation options.
+
+- For the ordinary bufferized pipeline, group stage 1 and stage 2 when these
+  select ordinary auto-multibuffer off and on. Compile the enabled anchor to
+  obtain the pre-PlanMemory allocation graph and project the disabled candidate
+  by removing the extra ordinary buffer copies.
+- For a compatible DynamicCV pipeline, reuse the existing `(1,1)` anchor and
+  the incremental model. The compiler UB peak and hardware specification come
+  from the anchor compile. AIV sub-block binding must be visible in the
+  planning IR before its incremental estimates are used.
+
+Estimates prioritize the shortlist. The compiler confirms candidates that
+reach benchmarking, and postponed candidates remain available for fallback.
+A missing snapshot or inconsistent hardware information leaves the regular
+ranking available. An anchor can run through full vendor compilation. Count
+anchor compiles and scoring time when measuring the search cost.
 
 ## Autotune within a UB budget on A5
 

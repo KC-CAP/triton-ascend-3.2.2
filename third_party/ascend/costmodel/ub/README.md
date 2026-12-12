@@ -1,4 +1,21 @@
-# PlanComputeBlock UB cost model
+# UB cost models
+
+## Target-driven pre-PlanMemory estimate
+
+The pre-PlanMemory model accepts one bufferized MLIR module before address
+placement. It reads `hacc.target`, `UB_SIZE` and `UB_ALIGN_SIZE` from the
+compiler's device specification. It projects explicitly scoped UB allocations,
+view aliases, local uses, loop liveness and multibuffer marks into PlanLite.
+The same code accepts A2 and A5 IR. The estimate requires a consistent device
+specification and statically sized UB allocations.
+
+The estimate is advisory. It can differ from PlanMemory when inter-region
+liveness, out-of-line calls, scratch allocation, or in-place reuse affect the
+layout. `prune_allowed` is false. Runtime shortlist selection can reuse a probe
+from one full anchor compile per compatible ordinary-multibuffer group. The anchor can run through full vendor
+compilation.
+
+## PlanComputeBlock DynamicCV model
 
 This package ports the Python model from [Youngscc's UB modeling commit](https://github.com/Youngscc/triton-ascend/commit/81eb857dfc06619abbf38677d967a2f162ec781f).
 

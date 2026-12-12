@@ -77,6 +77,31 @@ class CostmodelRuntimeTest(unittest.TestCase):
         self.assertEqual(primary, ["feasible", "unknown"])
         self.assertEqual(fallback, ["slow_feasible", "fast_over_budget"])
 
+    def test_target_ub_estimates_drive_shortlist_without_a_user_budget(self):
+        configs = ["fast", "fits", "unknown"]
+        prepared = {
+            config: {"ttir": config, "arg_bindings": "", "compile_params": "", "target_ub_group": "same"}
+            for config in configs
+        }
+        backend = types.SimpleNamespace(target=types.SimpleNamespace(arch="Ascend910B2"))
+        with patch.object(self.cm, "_materialize_costmodel_input", side_effect=lambda _, cfg, *args: prepared[cfg]), \
+                patch.object(self.cm, "costmodel_bench", side_effect=lambda item: (None, configs.index(item["ttir"]) + 1)), \
+                patch.object(self.cm, "_estimate_target_ub_groups", return_value=({"fast": 220, "fits": 100}, 192)) as probe:
+            primary, fallback = self.cm.prune_configs_by_costmodel(backend, None, configs, {}, {}, {"top_k": 1})
+        self.assertEqual(primary, ["fits"])
+        self.assertEqual(fallback, ["unknown", "fast"])
+        probe.assert_called_once_with({"same": [prepared[config] for config in configs]})
+
+    def test_target_ub_selection_can_run_without_a_ttir_timing_profile(self):
+        backend = types.SimpleNamespace(target=types.SimpleNamespace(arch="UnprofiledTarget"))
+        item = {"ttir": "module {}", "arg_bindings": "", "compile_params": "", "target_ub_group": "same"}
+        with patch.object(self.cm, "_materialize_costmodel_input", return_value=item), \
+                patch.object(self.cm, "costmodel_bench") as score, \
+                patch.object(self.cm, "_estimate_target_ub_groups", return_value=({"large": 220, "small": 100}, 192)):
+            result = self.cm.prune_configs_by_costmodel(backend, None, ["large", "small"], {}, {}, {"top_k": 1})
+        self.assertEqual(result, (["small"], ["large"]))
+        score.assert_not_called()
+
     def test_ub_model_coordinates_require_a_compatible_configuration(self):
         options = types.SimpleNamespace(enable_dynamic_cv_pipeline=True, vf_merge_level=0, multibuffer=True,
                                         enable_preload=False, enable_ubuf_saving=False,
@@ -96,6 +121,13 @@ class CostmodelRuntimeTest(unittest.TestCase):
         self.assertEqual(
             peak("[AscendNPU IR] Allocated UB size = 8192 bits\n"
                  "[AscendNPU IR] Allocated UB size = 16384 bits\n"), 16384)
+
+    def test_ordinary_ub_group_applies_to_legacy_and_regbased_vector_paths(self):
+        for regbased in (False, True):
+            opts = types.SimpleNamespace(ir_override=None, enable_tla_mode=False, is_pure_simt=False,
+                                         compile_on_910_95=regbased, enable_dynamic_cv_pipeline=False, multibuffer=True,
+                                         multibuffer_mode=None, num_stages=2)
+            self.assertEqual(self.cm._target_ub_coordinates(opts), ("ordinary", 2, 2, {"num_stages"}))
 
     def test_model_pruning_keeps_equivalent_candidates_and_orders_fallback(self):
         configs = ["wide", "fast", "same", "unscored", "slow"]

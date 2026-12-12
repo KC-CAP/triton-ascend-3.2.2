@@ -101,7 +101,17 @@ class _FakePassManager:
 
 
 @pytest.fixture(scope="module")
-def compiler_module():
+def ascend_backend_sources():
+    path = Path(__file__).resolve().parents[2] / "backend"
+    installed = importlib.import_module("triton.backends.ascend")
+    with pytest.MonkeyPatch.context() as patch:
+        # Source-level tests can run with a wheel that predates backend helpers.
+        patch.setattr(installed, "__path__", [*installed.__path__, str(path)])
+        yield path
+
+
+@pytest.fixture(scope="module")
+def compiler_module(ascend_backend_sources):
     """Load this checkout's compiler without depending on installed Ascend utils.
 
     The test invokes only ``ttir_to_npubin`` and replaces all external tool
@@ -109,7 +119,7 @@ def compiler_module():
     contract test runnable when the installed Triton wheel predates an import
     added by this checkout (for example ``_enable_msdebug``).
     """
-    compiler_path = Path(__file__).resolve().parents[2] / "backend" / "compiler.py"
+    compiler_path = ascend_backend_sources / "compiler.py"
     module_name = "triton.backends.ascend.compiler_layout_memory_contract_under_test"
     utils_name = "triton.backends.ascend.utils"
     driver_name = "triton.backends.ascend.driver"
@@ -567,7 +577,7 @@ def _run_linalg_to_npubin(compiler, monkeypatch, function_name, has_blacklist_op
     result = getattr(compiler, function_name)(
         "module {}",
         {},
-        SimpleNamespace(debug=False, target_arch="Ascend950PR", is_pure_simt=False),
+        SimpleNamespace(debug=False, target_arch="Ascend950PR", is_pure_simt=False, autotune_ub_budget_bytes=None),
     )
     assert result == b"npubin"
     assert len(commands) == 1
@@ -1079,6 +1089,7 @@ def test_ttir_to_linalg_merge_concat_load_buffer_is_a5_only(
         compile_mode="simd",
         target_arch=arch or "Ascend910B1",
         enable_tla_mode=False,
+        autotune_ub_budget_bytes=None,
     )
 
     assert compiler_module.ttir_to_linalg(_FakeModule(events), metadata, options) == "module {}"
@@ -1151,6 +1162,7 @@ def test_ttir_to_linalg_dynamic_cv_pipeline_is_a5_only(
         compile_mode="simd",
         target_arch=arch,
         enable_tla_mode=False,
+        autotune_ub_budget_bytes=None,
     )
 
     assert compiler_module.ttir_to_linalg(_FakeModule(events), metadata, options) == "module {}"
@@ -1174,6 +1186,76 @@ def test_multibuffer_mode_preserves_values_and_metadata(compiler_module, arch, m
     assert restored.multibuffer_mode == expected
     assert restored.hash() == options.hash()
     assert restored.hash() != _parse_options(compiler_module, arch).hash()
+
+
+def test_a2_ub_recovery_preserves_option_provenance_across_compiler_round_trip(compiler_module):
+    arch = "Ascend910B4"
+    default = _parse_options(compiler_module, arch)
+    explicit = _parse_options(compiler_module, arch, {"multibuffer": True})
+    restored = _parse_options(compiler_module, arch, dict(explicit.__dict__))
+    assert default.a2_ub_recovery_options == ("enable_ubuf_saving", "multibuffer")
+    assert explicit.a2_ub_recovery_options == restored.a2_ub_recovery_options == ("enable_ubuf_saving", )
+    assert explicit.hash() != default.hash()
+    assert explicit.hash() == restored.hash()
+
+
+def test_target_ub_probe_observes_vendor_result_on_compiler_failure(compiler_module, monkeypatch, tmp_path):
+    from triton.backends.ascend import utils
+    from triton.backends.ascend.ub_probe import capture_ub_probe
+
+    compiler = compiler_module
+    options = _parse_options(compiler, "Ascend910B4", {"num_stages": 2})
+    command = ["/tool/bishengir-compile", "kernel.mlir", "-o", "kernel"]
+    monkeypatch.setattr(utils, "_probe_bishengir_compile_help", lambda: "--mlir-print-ir-before=<pass>", raising=False)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        raise compiler.subprocess.CalledProcessError(1, argv, stderr=b"native UB diagnostics")
+
+    monkeypatch.setattr(compiler.subprocess, "run", run)
+    with capture_ub_probe() as evidence, pytest.raises(compiler.subprocess.CalledProcessError):
+        compiler._run_vendor_npubin(command, {}, options, {}, tmp_path, tmp_path / "kernel.o", cv_resources=True)
+
+    assert len(calls) == 1 and "--mlir-print-ir-before=hivm-plan-memory" in calls[0]
+    assert evidence["result"].stderr == b"native UB diagnostics"
+    assert command == ["/tool/bishengir-compile", "kernel.mlir", "-o", "kernel"]
+
+
+@pytest.mark.parametrize("exact_ub_config", [False, True])
+def test_a2_ub_recovery_respects_exact_ub_compilation(compiler_module, monkeypatch, tmp_path, exact_ub_config):
+    from triton.backends.ascend import utils
+
+    compiler = compiler_module
+    options = _parse_options(compiler, "Ascend910B4", {"num_stages": 2})
+    binary = tmp_path / "kernel.o"
+    command = ["/tool/bishengir-compile", "kernel.mlir", "--enable-auto-multi-buffer=True", "-o", "kernel"]
+    monkeypatch.setattr(utils, "_probe_bishengir_compile_help", lambda: "--enable-ubuf-saving", raising=False)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if len(calls) == 1:
+            raise compiler.subprocess.CalledProcessError(
+                1, argv, stderr=b"error: ub overflow, requires 1638400 bits while 1572864 bits available!")
+        binary.write_bytes(b"verified-new-binary")
+        return compiler.subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(compiler.subprocess, "run", run)
+    metadata = dict(options.__dict__)
+    if exact_ub_config:
+        metadata["_ubtuner_exact_config"] = True
+        with pytest.raises(compiler.subprocess.CalledProcessError):
+            compiler._run_vendor_npubin(command, {}, options, metadata, tmp_path, binary, cv_resources=True)
+        assert len(calls) == 1
+        assert "ub_recovery" not in metadata
+        return
+    result = compiler._run_vendor_npubin(command, {}, options, metadata, tmp_path, binary, cv_resources=True)
+    assert result.returncode == 0
+    assert binary.read_bytes() == b"verified-new-binary"
+    assert len(calls) == 2
+    assert "--enable-auto-multi-buffer=True" in calls[1]
+    assert metadata["ub_recovery"]["requested_options"] == {"enable_ubuf_saving": True}
 
 
 @pytest.mark.parametrize("mode", [
