@@ -23,9 +23,11 @@ concurrency:
 jobs:
   docs-check:
     name: Docs gate
-    runs-on: linux-amd64-cpu-8-hk
-    container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend/triton:github_action
+    # The upstream runner is unavailable to forks. The checker also runs on hosted Ubuntu.
+    runs-on: ${{ github.repository == 'triton-lang/triton-ascend' && 'linux-amd64-cpu-8-hk' || 'ubuntu-latest' }}
+    container: >-
+      ${{ github.repository == 'triton-lang/triton-ascend' &&
+      'swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend/triton:github_action' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
