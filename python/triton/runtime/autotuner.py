@@ -57,6 +57,7 @@ class Autotuner(KernelInterface):
             self.pre_hook = pre_hook
             self.user_defined_pre_hook = True
         elif (len(self.reset_to_zero) > 0 or len(self.restore_value) > 0):
+
             def _pre_hook(kwargs, reset_only=False):
                 for name in self.reset_to_zero:
                     kwargs[name].zero_()

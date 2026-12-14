@@ -3138,7 +3138,7 @@ _DEFAULTS = {
 }
 
 _VALID_VALUES = {
-    "num_stages": [1, 2],
+    "num_stages": [1, 2, 3],
     "limit_auto_multi_buffer_of_local_buffer": ["no-limit", "no-l0c"],
     "set_workspace_multibuffer": [2, 4],
     "tile_mix_vector_loop": [2, 4, 8],

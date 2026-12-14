@@ -141,26 +141,24 @@ def plan_lite(
     scopes = {entry.memory_scope for entry in entries}
     if scopes - {"ub"}:
         raise UnsupportedModelError(f"PlanLite supports only UB entries, got {sorted(scopes)}")
-    alignments = {entry.alignment_bytes for entry in entries}
-    if len(alignments) > 1:
-        raise UnsupportedModelError("PlanLite requires one compiler scope alignment for all UB entries")
+    if entry_graph_complete and len({entry.alignment_bytes for entry in entries}) > 1:
+        raise UnsupportedModelError("PlanLite proofs require one compiler scope alignment for all UB entries")
     expanded = _expand_memory_entries(entries, multibuffer_num)
-    no_reuse_required = sum(entry.size_bytes for entry in expanded)
+    no_reuse_required = 0
+    sequential: list[BufferPlacement] = []
+    for entry in expanded:
+        offset = _align_up(no_reuse_required, entry.alignment_bytes)
+        sequential.append(BufferPlacement(entry.entry_id, entry.copy_index, offset, entry.size_bytes))
+        no_reuse_required = offset + entry.size_bytes
     live_lower_bound = _live_lower_bound(expanded)
 
     if no_reuse_required <= ub_capacity_bytes:
-        offset = 0
-        placements: list[BufferPlacement] = []
-        for entry in expanded:
-            offset = _align_up(offset, entry.alignment_bytes)
-            placements.append(BufferPlacement(entry.entry_id, entry.copy_index, offset, entry.size_bytes))
-            offset += entry.size_bytes
         return PlanLiteResult(
             status="exact_no_reuse" if entry_graph_complete else "partial_no_reuse_estimate",
             no_reuse_required_bytes=no_reuse_required,
             live_lower_bound_bytes=live_lower_bound,
-            predicted_peak_bytes=offset,
-            placements=tuple(placements),
+            predicted_peak_bytes=no_reuse_required,
+            placements=tuple(sequential),
             proof="all expanded entries fit in PlanMemory's no-reuse branch" if entry_graph_complete else None,
             reliable=entry_graph_complete,
             prune_allowed=False,

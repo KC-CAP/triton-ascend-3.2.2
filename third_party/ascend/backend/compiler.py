@@ -36,6 +36,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Dict, Optional, Tuple, Union
 from .debug_line_rewriter import rewrite_debug_line
+from .ub_probe import active_ub_probe
 
 from triton import knobs
 from triton._C.libtriton import ir, passes, ascend, buffer_ir
@@ -561,7 +562,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True, plan_compute_block_dum
         src_path = os.path.join(tmpdir, "kernel.ttir.mlir")
         dst_path = os.path.join(tmpdir, "kernel.ttadapter.mlir")
         capture_ub_plan = False
-        if opt.autotune_ub_budget_bytes is not None and not plan_compute_block_dump:
+        if (opt.autotune_ub_budget_bytes is not None or active_ub_probe() is not None) and not plan_compute_block_dump:
             from .runtime.costmodel_runtime import ub_model_coordinates
 
             capture_ub_plan = ub_model_coordinates(opt) == (1, 1)
@@ -938,9 +939,37 @@ def _save_npuir_debug_output(stdout_bytes: bytes, stderr_bytes: bytes, tmpdir: s
 def _run_vendor_npubin(cmd, env, opt, metadata, tmpdir, bin_path, *, cv_resources):
     from .block_batching_vendor import classify_vendor_failure, require_candidate_binary
     report = metadata.get("block_batching")
+    exact_ub_config = metadata.pop("_ubtuner_exact_config", False)
+    run = functools.partial(subprocess.run, env=env, capture_output=True, check=True)
+    probe = active_ub_probe() if report is None and not knobs.compilation.override else None
+    if probe is not None:
+        from .utils import _probe_bishengir_compile_help
+
+        # Probe options do not change the compilation identity. An already
+        # cached anchor without a snapshot can use the regular scoring path.
+        compiler_help = _probe_bishengir_compile_help()
+        if "--mlir-print-ir-before=" in compiler_help:
+            stages = "hivm-plan-memory,hivm-plan-memory-regbase" if opt.compile_on_910_95 else "hivm-plan-memory"
+            cmd = [*cmd, f"--mlir-print-ir-before={stages}", "--mlir-print-ir-module-scope", "--mlir-disable-threading"]
+            if ("--enable-print-memory-allocated-size" in compiler_help
+                    and "--enable-print-memory-allocated-size" not in cmd):
+                cmd.append("--enable-print-memory-allocated-size")
+        else:
+            probe = None
     try:
-        result = subprocess.run(cmd, env=env, capture_output=True, check=True)
+        if (report is None and probe is None and not exact_ub_config and getattr(opt, "a2_ub_recovery_options", ())
+                and not knobs.compilation.override):
+            from .ub_recovery import compile_with_ub_recovery
+            from .utils import _probe_bishengir_compile_help
+
+            result = compile_with_ub_recovery(run, cmd, options=opt.a2_ub_recovery_options,
+                                              compiler_help=_probe_bishengir_compile_help, binary=Path(bin_path),
+                                              callback=Path(tmpdir) / "libkernel.so", metadata=metadata)
+        else:
+            result = run(cmd)
     except subprocess.CalledProcessError as error:
+        if probe is not None:
+            probe["result"] = error
         if opt.debug:
             _save_npuir_debug_output(error.stdout, error.stderr, tmpdir, metadata["hash"])
         if report is not None:
@@ -948,6 +977,8 @@ def _run_vendor_npubin(cmd, env, opt, metadata, tmpdir, bin_path, *, cv_resource
             if decline is not None:
                 return decline
         raise
+    if probe is not None:
+        probe["result"] = result
     if opt.debug:
         _save_npuir_debug_output(result.stdout, result.stderr, tmpdir, metadata["hash"])
     if report is not None:
@@ -984,6 +1015,7 @@ def try_compile_with_config(linalg: str, ub_config: Dict[str, Any], metadata: di
     option_mapping = UB_TO_NPU_OPTION_MAP
 
     metadata = dict(metadata)
+    metadata["_ubtuner_exact_config"] = True
 
     for ub_key, meta_key in option_mapping.items():
         if ub_key in ub_config:
@@ -1593,6 +1625,8 @@ class NPUOptions:
     vf_merge_level: int = 1
     autotune_ub_budget_bytes: Optional[int] = None
     autotune_ub_vf_merge_level: Optional[int] = None
+    # Backend-owned set of vendor options that the caller left adjustable.
+    a2_ub_recovery_options: tuple = field(default=(), init=False)
     default_dot_input_precision: str = "ieee"
     allowed_dot_input_precisions: Tuple[str] = ("ieee", "hf32")
     max_num_imprecise_acc_default: int = 0
@@ -2013,6 +2047,14 @@ class AscendBackend(BaseBackend):
             # Frontend identity comes from the source.
             # A launch keyword alone cannot select TLA.
             object.__setattr__(options, "enable_tla_mode", frontend_kind == "tla")
+            if (not options.enable_tla_mode and not options.is_pure_simt and not options.ir_override
+                    and self.target.arch.lower().startswith("ascend910b")):
+                from .ub_recovery import a2_ub_recovery_options
+
+                explicit_names = {name for name in args if args[name] is not None}
+                adjustable = (tuple(normalized_opts.get("a2_ub_recovery_options", ()))
+                              if internal_options else a2_ub_recovery_options(self.target.arch, explicit_names))
+                object.__setattr__(options, "a2_ub_recovery_options", adjustable)
             # DynamicCV is A5-only. A6 remains register-based but must not
             # enter the DynamicCV lowering or pass its compiler flags.
             if not _is_a5_target_arch(self.target.arch):
