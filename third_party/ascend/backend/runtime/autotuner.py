@@ -49,7 +49,7 @@ from triton.runtime.autotuner import Autotuner, Config
 from triton.runtime.jit import MockTensor, compute_cache_key
 from triton.backends.ascend.utils import (_InternalNPUOptionInt, _remove_deprecated_npu_options,
                                           _RESERVED_NPU_OPTION_NAMES, _multibuffer_mode_to_tuple,
-                                          is_register_based_arch)
+                                          _probe_bishengir_compile_help, is_register_based_arch)
 
 from .autoparser import (LowDimsAxesParser, PtrNumsParser, ReductionAxesParser, SplitAxesParser, TilingAxesParser)
 from .dsl_analysis.cv_param_parser import parse_cv_params
@@ -61,6 +61,7 @@ from .dsl_analysis.vv_parser_options import (resolve_vv_parser_v2_enabled, resol
 from .utils import get_byte_per_numel, is_valid_axis_name, valid_axis_names
 from .ubtuner import UBTuner, get_origin_fn
 from .vector_axes import VectorAxes
+from ..ub_recovery import a2_ub_recovery_options
 
 # Import CV autotune components
 from .cv_autotune.generators.cv_tile_generator import CVTileGenerator
@@ -215,6 +216,41 @@ def _normalize_user_configs(configs):
     return normalized_configs
 
 
+def _expand_automatic_ub_configs(configs, arch, launch, hints, capabilities):
+    """Keep each base Config and vary the supported, unlocked A2 options."""
+    expanded = []
+    for config in configs:
+        expanded.append(config)
+        if (config.pre_hook or config.ir_override or getattr(config, "ubtune_cfg", None)
+                or config.kwargs.get("compile_mode", _DEFAULT_COMPILE_MODE) == "simt_only"
+                or config.kwargs.get("block_batching_factor") not in (None, 1)
+                or config.kwargs.get("multibuffer_mode") is not None):
+            continue
+        explicit = {name for name, value in config.kwargs.items() if value is not None}
+        default_stages = config.num_stages in (2, 3) and getattr(config, "_ascend_default_num_stages", False)
+        if config.num_stages is not None and not default_stages:
+            explicit.add("num_stages")
+        if config.kwargs.get("enable_ubuf_saving") is True and getattr(config, "_ascend_default_ubuf_saving", False):
+            explicit.discard("enable_ubuf_saving")
+        explicit.update(name for name, value in launch.items() if value is not None)
+        if "enable_ubuf_saving" in launch:
+            explicit.add("enable_ubuf_saving")
+        explicit.update(hints)
+        adjustable = a2_ub_recovery_options(arch, explicit)
+        stages = [config.num_stages]
+        saving = [config.kwargs.get("enable_ubuf_saving")]
+        if "multibuffer" in adjustable and capabilities[0] and config.num_stages != 1:
+            stages.append(1)
+        if "enable_ubuf_saving" in adjustable and capabilities[1]:
+            saving.append(saving[0] is not True)
+        for num_stages, ubuf_saving in itertools.islice(itertools.product(stages, saving), 1, None):
+            options = config.kwargs.copy()
+            if ubuf_saving is not None:
+                options["enable_ubuf_saving"] = ubuf_saving
+            expanded.append(_clone_config_with_kwargs(config, options, num_stages))
+    return list(dict.fromkeys(expanded))
+
+
 def _validate_reserved_npu_option_names(arg_names) -> None:
     conflicts = sorted(set(arg_names) & _RESERVED_NPU_OPTION_NAMES)
     if conflicts:
@@ -314,7 +350,12 @@ def _expand_configs_with_hints(fn, configs, config_hints: Dict[str, object]):
                     num_stages = value
                 else:
                     new_kwargs[key] = value
-            expanded_configs.append(_clone_config_with_kwargs(config, new_kwargs, num_stages))
+            expanded = _clone_config_with_kwargs(config, new_kwargs, num_stages)
+            if "num_stages" not in config_hints and getattr(config, "_ascend_default_num_stages", False):
+                expanded._ascend_default_num_stages = True
+            if "enable_ubuf_saving" not in config_hints and getattr(config, "_ascend_default_ubuf_saving", False):
+                expanded._ascend_default_ubuf_saving = True
+            expanded_configs.append(expanded)
     return expanded_configs
 
 
@@ -2103,6 +2144,64 @@ class AutoTilingTuner(Autotuner):
                     f"Excluded by the {time_limit}s benchmark time budget; rough_time={rough_timings[config]} ms.")
         return {cfg: run_fns[cfg] for cfg in valid_configs}
 
+    def _automatic_ub_search_key(self, kwargs):
+        if (self.costmodel_options is not None or self.enable_ubtuner or self.user_defined_pre_hook
+                or self.user_defined_post_hook or knobs.compilation.override
+                or knobs.runtime.add_stages_inspection_hook is not None or kwargs.get("compile_mode") == "simt_only"
+                or kwargs.get("ir_override") or kwargs.get("block_batching_factor") not in (None, 1)
+                or kwargs.get("multibuffer_mode") is not None or kwargs.get("num_stages") is not None):
+            return None
+        fn = self.fn
+        while isinstance(fn, triton.runtime.Heuristics):
+            if {
+                    "compile_mode", "num_stages", "multibuffer", "multibuffer_mode", "enable_ubuf_saving",
+                    "block_batching_factor", "ir_override"
+            }.intersection(fn.values):
+                return None
+            fn = fn.fn
+        if (not isinstance(fn, triton.runtime.JITFunction) or fn.pre_run_hooks
+                or {"num_stages", "multibuffer", "enable_ubuf_saving"}.intersection(self.arg_names)):
+            return None
+        target = triton.runtime.driver.active.get_current_target()
+        if target.backend != "npu" or not target.arch.lower().startswith("ascend910b"):
+            return None
+        try:
+            help_text = _probe_bishengir_compile_help()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        flags = {line.split()[0].partition("=")[0] for line in help_text.splitlines() if line.lstrip().startswith("--")}
+        if "--mlir-print-ir-before" not in flags:
+            return None
+        capabilities = ("--enable-auto-multi-buffer" in flags, "--enable-ubuf-saving" in flags)
+        if not any(capabilities):
+            return None
+        launch_options = tuple(
+            sorted((name, repr(value))
+                   for name, value in kwargs.items()
+                   if name not in self.arg_names and name not in {"grid", "warmup"}))
+        return target.arch, capabilities, launch_options
+
+    def prune_configs(self, kwargs, *, automatic_ub=True):
+        configs = super().prune_configs(kwargs)
+        search = getattr(self, "_automatic_ub_search", None) if automatic_ub else None
+        if search is None or any(config.pre_hook for config in configs):
+            return configs
+        arch, capabilities, _ = search
+        expanded = _expand_automatic_ub_configs(configs, arch, kwargs, self._raw_config_hints, capabilities)
+        if getattr(self, "_user_config_diagnostics", None) is not None:
+            self._user_config_diagnostics.reset_configs(expanded)
+        from triton.compiler.compiler import make_backend
+
+        try:
+            backend = make_backend(triton.runtime.driver.active.get_current_target())
+            primary, self._costmodel_fallback_configs = backend.prune_configs_by_costmodel(
+                self.fn, expanded, self.nargs, kwargs, {"automatic_ub": True})
+        except Exception as error:
+            warnings.warn(f"Automatic UB filtering failed: {error}. Benchmarking expanded candidates.", RuntimeWarning,
+                          stacklevel=2)
+            return expanded
+        return primary
+
     def generate_key_and_configs(self, *args, **kwargs):
         self.nargs = dict(zip(self.arg_names, args))
         compile_mode = kwargs.get("compile_mode", _DEFAULT_COMPILE_MODE)
@@ -2154,6 +2253,9 @@ class AutoTilingTuner(Autotuner):
                 ("costmodel_ub", (kwargs["autotune_ub_budget_bytes"], self.costmodel_options.get("ub_margin_bytes", 0),
                                   kwargs.get("autotune_ub_vf_merge_level"), str(self.costmodel_options["top_k"]),
                                   str(self.costmodel_options.get("hardware_config") or ""))))
+        self._automatic_ub_search = self._automatic_ub_search_key(kwargs)
+        if self._automatic_ub_search is not None:
+            key.append(("automatic_ub", self._automatic_ub_search))
 
         key = tuple(key)
         if key not in self.cache:
@@ -2183,9 +2285,12 @@ class AutoTilingTuner(Autotuner):
             if getattr(self, "_user_config_diagnostics", None) is not None:
                 self._user_config_diagnostics.reset_configs(expanded_user_configs)
             if len(self.gen_configs) == 0 and len(self.user_configs) == 0:
+                default = Config({}, num_warps=4, num_stages=None if has_mode else 2, num_ctas=1)
+                if not has_mode:
+                    default._ascend_default_num_stages = True
                 self.configs = _expand_configs_with_hints(
                     self.fn,
-                    [Config({}, num_warps=4, num_stages=None if has_mode else 2, num_ctas=1)],
+                    [default],
                     self.config_hints if has_mode else {},
                 )
             else:
@@ -2339,6 +2444,8 @@ class AutoTilingTuner(Autotuner):
                 key_names.append("multibuffer_mode")
             if budget_enabled:
                 key_names.append("costmodel_ub")
+            if self._automatic_ub_search is not None:
+                key_names.append("automatic_ub")
             key_fields = ", ".join(f"{name}={value[1]!r}" if isinstance(value, tuple) and len(value) == 2
                                    and value[0] == name else f"{name}={value!r}" for name, value in zip(key_names, key))
             print(f"Triton autotuning for function {self.base_fn.__name__},\n"
@@ -2775,7 +2882,7 @@ class AutoTilingTuner(Autotuner):
         self._apply_costmodel_ub_policy(kwargs)
         self._inject_grid_num_tiles(kwargs)
         _ = self.generate_key_and_configs(*args, **kwargs)
-        pruned_configs = self.prune_configs(kwargs)
+        pruned_configs = self.prune_configs(kwargs, automatic_ub=False)
         ret = []
 
         def warmup_config(config):
@@ -3418,6 +3525,11 @@ def get_max_configs(config, kernel_type="mixcv", **kwargs):
                             num_stages=num_stages_val if num_stages_val is not None else config.num_stages,
                             num_ctas=config.num_ctas, maxnreg=config.maxnreg, pre_hook=config.pre_hook,
                             ir_override=config.ir_override)
+        if "num_stages" not in kwargs and getattr(config, "_ascend_default_num_stages", False):
+            new_config._ascend_default_num_stages = True
+        if ("enable_ubuf_saving" not in kwargs
+                and ("enable_ubuf_saving" not in base_kwargs or getattr(config, "_ascend_default_ubuf_saving", False))):
+            new_config._ascend_default_ubuf_saving = True
         new_configs.append(new_config)
 
     return new_configs

@@ -293,9 +293,13 @@ def _target_ub_coordinates(options):
         return "dynamic", coordinates, (1, 1), {"buf_slot_num_of_veccore", "multibuffer_mode"}
     # Outside DynamicCV, these stage values switch ordinary auto-multibuffer
     # in both vendor command builders. Keep every other option fixed.
+    stages = options.num_stages
+    if stages == 3 and getattr(options, "target_arch", "").lower().startswith("ascend910b"):
+        # On this compiler path stages 2 and 3 both enable ordinary auto-multibuffer.
+        stages = 2
     if (not options.enable_dynamic_cv_pipeline and options.multibuffer and options.multibuffer_mode is None
-            and options.num_stages in (1, 2)):
-        return "ordinary", options.num_stages, 2, {"num_stages"}
+            and stages in (1, 2)):
+        return "ordinary", stages, 2, {"num_stages", "a2_ub_recovery_options"}
     return None
 
 
@@ -566,19 +570,20 @@ def _estimate_target_ub_groups(groups):
 
 
 def prune_configs_by_costmodel(backend, fn, configs, named_args, runtime_kwargs, policy):
-    top_k = policy["top_k"]
+    automatic_ub = policy.get("automatic_ub", False)
+    top_k = 1.0 if automatic_ub else policy["top_k"]
     keep = math.ceil(len(configs) * top_k) if isinstance(top_k, float) else top_k
-    if keep >= len(configs):
+    if len(configs) <= 1 or (not automatic_ub and keep >= len(configs)):
         return configs, []
     configured_profile = policy.get("hardware_config", "")
-    try:
-        profile = resolve_autotune_hardware_config(backend.target.arch, configured_profile)
-    except ValueError:
-        if configured_profile:
-            raise
-        # An unavailable TTIR timing profile does not prevent observing the
-        # compiler's UB capacity or keeping candidates for real compilation.
-        profile = None
+    profile = None
+    if not automatic_ub:
+        try:
+            profile = resolve_autotune_hardware_config(backend.target.arch, configured_profile)
+        except ValueError:
+            if configured_profile:
+                raise
+            # An unavailable TTIR timing profile does not prevent observing the compiler's UB capacity.
     scores, keys, groups = {}, {}, {}
     budget = policy.get("ub_budget_bytes")
     for config in configs:
@@ -598,6 +603,13 @@ def prune_configs_by_costmodel(backend, fn, configs, named_args, runtime_kwargs,
         return select_ub_budgeted_configs(configs, scores, keys, top_k, estimates, budget,
                                           policy.get("ub_margin_bytes", 0))
     estimates, capacity = _estimate_target_ub_groups(groups)
+    if automatic_ub:
+        if capacity is None:
+            return configs, []
+        primary, fallback = [], []
+        for config in configs:
+            (fallback if estimates.get(config, 0) > capacity else primary).append(config)
+        return primary, fallback
     if estimates and capacity is not None:
         return select_ub_budgeted_configs(configs, scores, keys, top_k, estimates, capacity, 0)
     return select_costmodel_configs(configs, scores, keys, top_k)

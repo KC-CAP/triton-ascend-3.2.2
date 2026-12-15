@@ -51,6 +51,7 @@ def _patch_config_init():
     def _patched_config_init(self, kwargs, num_warps=4, num_stages=_default_num_stages, num_ctas=1, maxnreg=None,
                              pre_hook=None, ir_override=None, **extra):
         has_mode = kwargs.get("multibuffer_mode") is not None
+        uses_default_stages = num_stages is _default_num_stages and not has_mode
         if num_stages is _default_num_stages:
             num_stages = None if has_mode else 3
         if has_mode:
@@ -59,6 +60,10 @@ def _patch_config_init():
             from triton.backends.ascend.utils import _multibuffer_mode_to_tuple
             kwargs = dict(kwargs, multibuffer_mode=_multibuffer_mode_to_tuple(kwargs["multibuffer_mode"]))
         _original_config_init(self, kwargs, num_warps, num_stages, num_ctas, maxnreg, pre_hook, ir_override)
+        if uses_default_stages or extra.get("_ascend_default_num_stages", False):
+            self._ascend_default_num_stages = True
+        if extra.get("_ascend_default_ubuf_saving", False):
+            self._ascend_default_ubuf_saving = True
         if "ubtune_cfg" in extra:
             setattr(self, "ubtune_cfg", extra["ubtune_cfg"])
 

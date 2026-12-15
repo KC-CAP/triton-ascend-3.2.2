@@ -63,6 +63,14 @@ generation, model scoring and fallback in the tuning wall time.
 
 ## Automatic UB capacity in a cost-model shortlist
 
+On Ascend 910B, the Ascend `autotune` and `max_autotune` entry points can use
+the UB model with the existing tiling configs alone. TA keeps the base choices
+and expands the supported compiler options that the caller leaves adjustable.
+For ordinary buffering, this can add a single-stage candidate and toggle UB
+saving. The default policy sends candidates that fit or lack a prediction to
+benchmarking. It retains predicted overflows for fallback. Explicit cost-model
+policies continue to use their configured search rules.
+
 On an Ascend cost-model shortlist without a software `ub_budget_bytes`
 override, TA can read the effective UB limit and alignment from the compiler
 IR of one compiled anchor per compatible candidate group. No device profile or
