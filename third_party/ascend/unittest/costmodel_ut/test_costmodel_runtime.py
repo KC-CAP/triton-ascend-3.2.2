@@ -102,6 +102,25 @@ class CostmodelRuntimeTest(unittest.TestCase):
         self.assertEqual(result, (["small"], ["large"]))
         score.assert_not_called()
 
+    def test_automatic_ub_faults_are_deferred_without_a_performance_profile(self):
+        configs = ["overflow", "unknown", "fits"]
+        prepared = {"ttir": "module {}", "arg_bindings": "", "compile_params": "", "target_ub_group": "same"}
+        backend = types.SimpleNamespace(target=types.SimpleNamespace(arch="Ascend910B2"))
+        with patch.object(self.cm, "_materialize_costmodel_input", return_value=prepared), \
+                patch.object(self.cm, "resolve_autotune_hardware_config") as profile, \
+                patch.object(self.cm, "_estimate_target_ub_groups", return_value=({"overflow": 193, "fits": 192}, 192)):
+            self.assertEqual(self.cm.prune_configs_by_costmodel(backend, None, configs, {}, {}, {"automatic_ub": True}),
+                             (["unknown", "fits"], ["overflow"]))
+        profile.assert_not_called()
+
+    def test_automatic_ub_retains_every_candidate_when_capacity_is_unknown(self):
+        configs = ["a", "b"]
+        item = {"ttir": "module {}", "arg_bindings": "", "compile_params": ""}
+        with patch.object(self.cm, "_materialize_costmodel_input", return_value=item), \
+                patch.object(self.cm, "_estimate_target_ub_groups", return_value=({}, None)):
+            self.assertEqual(self.cm.prune_configs_by_costmodel(None, None, configs, {}, {}, {"automatic_ub": True}),
+                             (configs, []))
+
     def test_ub_model_coordinates_require_a_compatible_configuration(self):
         options = types.SimpleNamespace(enable_dynamic_cv_pipeline=True, vf_merge_level=0, multibuffer=True,
                                         enable_preload=False, enable_ubuf_saving=False,
@@ -127,7 +146,14 @@ class CostmodelRuntimeTest(unittest.TestCase):
             opts = types.SimpleNamespace(ir_override=None, enable_tla_mode=False, is_pure_simt=False,
                                          compile_on_910_95=regbased, enable_dynamic_cv_pipeline=False, multibuffer=True,
                                          multibuffer_mode=None, num_stages=2)
-            self.assertEqual(self.cm._target_ub_coordinates(opts), ("ordinary", 2, 2, {"num_stages"}))
+            self.assertEqual(self.cm._target_ub_coordinates(opts),
+                             ("ordinary", 2, 2, {"num_stages", "a2_ub_recovery_options"}))
+        opts.num_stages = 3
+        opts.target_arch = "Ascend910B2"
+        self.assertEqual(self.cm._target_ub_coordinates(opts),
+                         ("ordinary", 2, 2, {"num_stages", "a2_ub_recovery_options"}))
+        opts.target_arch = "Ascend950PR"
+        self.assertIsNone(self.cm._target_ub_coordinates(opts))
 
     def test_model_pruning_keeps_equivalent_candidates_and_orders_fallback(self):
         configs = ["wide", "fast", "same", "unscored", "slow"]
