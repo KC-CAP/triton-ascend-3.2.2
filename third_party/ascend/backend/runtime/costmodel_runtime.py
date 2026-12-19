@@ -286,24 +286,37 @@ def ub_model_coordinates(options):
     return None
 
 
-def _target_ub_coordinates(options):
+def _target_ub_coordinates(options, automatic_ub=False):
     if options.ir_override or options.enable_tla_mode or options.is_pure_simt:
         return None
     if coordinates := ub_model_coordinates(options):
         return "dynamic", coordinates, (1, 1), {"buf_slot_num_of_veccore", "multibuffer_mode"}
+    if automatic_ub and getattr(options, "compile_on_910_95", False):
+        # A preload scope can keep its own marks even with automatic buffering off.
+        # Only share an anchor for a controlled local UB-only mode change.
+        mode = dict(options.multibuffer_mode or ())
+        count = mode.pop("ub", None)
+        if (not options.enable_dynamic_cv_pipeline and options.enable_preload is False and options.multibuffer
+                and mode == {"gm": 1, "l1": 1, "l0c": 1} and count in (1, 2)):
+            return "copies", count, 2, {"multibuffer_mode"}
+        return "preplan", None, None, set()
     # Outside DynamicCV, these stage values switch ordinary auto-multibuffer
     # in both vendor command builders. Keep every other option fixed.
     stages = options.num_stages
-    if stages == 3 and getattr(options, "target_arch", "").lower().startswith("ascend910b"):
-        # On this compiler path stages 2 and 3 both enable ordinary auto-multibuffer.
+    if stages == 3:
+        # Both command builders enable ordinary auto-multibuffer for stages 2 and 3.
         stages = 2
     if (not options.enable_dynamic_cv_pipeline and options.multibuffer and options.multibuffer_mode is None
             and stages in (1, 2)):
         return "ordinary", stages, 2, {"num_stages", "a2_ub_recovery_options"}
+    if automatic_ub:
+        # No validated delta model for this combination. Preserve all compiler
+        # options and estimate from this candidate's own allocations.
+        return "preplan", None, None, set()
     return None
 
 
-def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardware_config):
+def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardware_config, automatic_ub=False):
     """Run the real launch binder and frontend stages through optimized TTIR."""
     from triton import knobs
     from triton._C.libtriton import ir
@@ -387,14 +400,18 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardwar
         if coords == (1, 1):
             item["ub_anchor"] = (fn, tuple(named_args.values()), {**kwargs, "grid": launch_grid})
     elif not use_ub_budget and not knobs.compilation.override and knobs.runtime.add_stages_inspection_hook is None:
-        if family := _target_ub_coordinates(options):
+        if family := _target_ub_coordinates(options, automatic_ub):
             strategy, coords, anchor_coords, varied = family
             fixed_options = tuple(
                 (name, repr(value)) for name, value in sorted(vars(options).items()) if name not in varied)
             item["target_ub_group"] = (target.arch, strategy, ttir, item["arg_bindings"], fixed_options)
+            item["ub_options"] = vars(options)
             item["ub_coordinates"] = coords
+            request = (fn, tuple(named_args.values()), {**kwargs, "grid": launch_grid})
             if coords == anchor_coords:
-                item["ub_anchor"] = (fn, tuple(named_args.values()), {**kwargs, "grid": launch_grid})
+                item["ub_anchor"] = request
+            if automatic_ub:
+                item["ub_request"] = request
     return item
 
 
@@ -485,6 +502,22 @@ def _estimate_ub_groups(groups):
     return estimates
 
 
+def _target_ub_probes(groups):
+    for (target, strategy, *_), items in groups.items():
+        anchor = next((item["ub_anchor"] for item in items if "ub_anchor" in item), None)
+        by_coordinate = {}
+        for item in items:
+            by_coordinate.setdefault(item["ub_coordinates"], []).append(item)
+        if anchor is not None and len(by_coordinate) > 1:
+            yield target, strategy, items, anchor
+        else:
+            # Without a usable group baseline, automatic UB can still inspect
+            # each distinct candidate without extrapolating across options.
+            for same in by_coordinate.values():
+                if "ub_request" in same[0]:
+                    yield target, "preplan", same, same[0]["ub_request"]
+
+
 def _estimate_target_ub_groups(groups):
     if not groups:
         return {}, None
@@ -494,19 +527,34 @@ def _estimate_target_ub_groups(groups):
     from ..ub_recovery import parse_ub_overflow
     try:
         from ..costmodel.ub import UbCostModel, UnsupportedModelError
+        from ..costmodel.ub.parameters import estimate_candidate, project_ub_copies
         from ..costmodel.ub.preplan import estimate_preplan_ub, preplan_snapshots, read_ub_hardware
+        from ..costmodel.ub.preplan import select_ub_snapshot
     except ModuleNotFoundError as error:
         if error.name not in ("triton.backends.ascend.costmodel", "triton.backends.ascend.costmodel.ub"):
             raise
         from third_party.ascend.costmodel.ub import UbCostModel, UnsupportedModelError
+        from third_party.ascend.costmodel.ub.parameters import estimate_candidate, project_ub_copies
         from third_party.ascend.costmodel.ub.preplan import estimate_preplan_ub, preplan_snapshots, read_ub_hardware
+        from third_party.ascend.costmodel.ub.preplan import select_ub_snapshot
 
     model = UbCostModel()
     estimates, limits = {}, set()
-    for (target, strategy, *_), items in groups.items():
-        anchor = next((item["ub_anchor"] for item in items if "ub_anchor" in item), None)
-        if anchor is None or len({item["ub_coordinates"] for item in items}) < 2:
-            continue
+
+    def probes():
+        for target, strategy, items, anchor in _target_ub_probes(groups):
+            yield target, strategy, items, anchor
+            if strategy in ("copies", "dynamic"):
+                # A pass can decide against marking any buffer or fall back
+                # to another pipeline. Inspect non-anchor candidates directly.
+                pending = {}
+                for item in items:
+                    if item["config"] not in estimates and "ub_request" in item and "ub_anchor" not in item:
+                        pending.setdefault(item["ub_coordinates"], []).append(item)
+                for same in pending.values():
+                    yield target, "preplan", same, same[0]["ub_request"]
+
+    for target, strategy, items, anchor in probes():
         fn, args, kwargs = anchor
         kernel = None
         with exact_request_scope(), capture_ub_probe() as probe:
@@ -524,20 +572,35 @@ def _estimate_target_ub_groups(groups):
         stderr = (result.stderr or b"").decode(errors="replace")
         if result.returncode and (not 0 < result.returncode < 128 or parse_ub_overflow(stdout + "\n" + stderr) is None):
             continue
-        snapshots = list(preplan_snapshots(stdout + "\n" + stderr))
-        if not snapshots:
-            continue
+        diagnostics = stdout + "\n" + stderr
         try:
-            hardware = read_ub_hardware(snapshots[0], expected_target=target)
-            if strategy == "ordinary":
-                # Skip the earlier tensor/GM planning stage. Use the first
-                # UB snapshot, before any vendor retry can change buffering.
-                ir = next(
-                    (text for text in snapshots if re.search(r"memref\.alloc\([^\n]+#hivm.address_space<ub>", text)),
-                    None)
+            if strategy in ("ordinary", "preplan", "copies"):
+                ir = select_ub_snapshot(diagnostics)
                 if ir is None:
                     continue
-                original = estimate_preplan_ub(ir, expected_target=target).estimated_peak_bytes
+                reference = next((item for item in items if "ub_anchor" in item), items[0])
+                estimate, _ = estimate_candidate(ir, reference.get("ub_options", {}), expected_target=target)
+                hardware = estimate.hardware
+                original = estimate.estimated_peak_bytes
+                if strategy == "copies":
+                    limits.add(hardware.capacity_bytes)
+                    values = {2: original}
+                    marks = {
+                        e.fixed_count
+                        for fn_entries in estimate.functions
+                        for e in fn_entries
+                        if e.fixed_count > 1
+                    }
+                    if marks == {2} and "retrying compilation" not in (stdout + stderr).lower():
+                        values[1] = project_ub_copies(estimate, 1)
+                    estimates.update((item["config"], values[item["ub_coordinates"]])
+                                     for item in items
+                                     if item["ub_coordinates"] in values)
+                    continue
+                if strategy == "preplan":
+                    limits.add(hardware.capacity_bytes)
+                    estimates.update((item["config"], original) for item in items)
+                    continue
                 single = estimate_preplan_ub(ir, expected_target=target,
                                              disable_ordinary_multibuffer=True).estimated_peak_bytes
                 measured = (parse_autotune_ub_peak_bits(stdout) if result.returncode == 0
@@ -545,6 +608,10 @@ def _estimate_target_ub_groups(groups):
                 baseline = (measured + 7) // 8 if measured is not None else original
                 values = {1: max(0, baseline + single - original), 2: baseline}
             else:
+                snapshots = list(preplan_snapshots(diagnostics))
+                if not snapshots:
+                    continue
+                hardware = read_ub_hardware(snapshots[0], expected_target=target)
                 metadata = getattr(kernel, "metadata", None)
                 plan = getattr(metadata, "autotune_ub_plan_ir", None)
                 measured = parse_autotune_ub_peak_bits(stdout)
@@ -558,7 +625,7 @@ def _estimate_target_ub_groups(groups):
                 values = {(row.intra_cache_num, row.multibuffer_num): (measured + 7) // 8 + row.total_from_11_bytes
                           for row in model.evaluate_all(prepared)
                           if row.total_from_11_bytes is not None}
-        except UnsupportedModelError as error:
+        except (UnsupportedModelError, ValueError) as error:
             _warn_costmodel(f"UB estimate unavailable for {items[0]['config']}: {error}")
             continue
         limits.add(hardware.capacity_bytes)
@@ -588,7 +655,7 @@ def prune_configs_by_costmodel(backend, fn, configs, named_args, runtime_kwargs,
     budget = policy.get("ub_budget_bytes")
     for config in configs:
         try:
-            item = _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, profile)
+            item = _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, profile, automatic_ub)
             if budget is not None and "ub_group" in item:
                 groups.setdefault(item["ub_group"], []).append(item)
             elif budget is None and "target_ub_group" in item:

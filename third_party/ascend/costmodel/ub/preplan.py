@@ -37,6 +37,8 @@ class PreplanUbEstimate:
     no_reuse_bytes: int
     verdict: str
     prune_allowed: bool = False
+    # Keep allocations separated by device function. SSA names are local.
+    functions: tuple = ()
 
 
 def read_ub_hardware(ir, *, expected_target=None):
@@ -69,9 +71,26 @@ def preplan_snapshots(diagnostics):
             yield ir
 
 
+def select_ub_snapshot(diagnostics):
+    """Select the bufferized module, never a mix of separate attempts."""
+    snapshots = [
+        ir for ir in preplan_snapshots(diagnostics) if re.search(r"memref\.alloca?\([^\n]+#hivm.address_space<ub>", ir)
+    ]
+    if not snapshots:
+        return None
+    # Regbase has earlier planning passes even when there is no retry.
+    # They precede VF bufferization and can already have UB allocations.
+    if "(hivm-plan-memory-regbase)" in diagnostics:
+        if re.search(r"retrying compilation|compilation then succeeded", diagnostics, re.I):
+            return None
+        return snapshots[-1]
+    return snapshots[0]
+
+
 def _function_entries(function, scope_alignment):
     allocations = {}
     aliases = {}
+    scopes = []
     uses = defaultdict(list)
     copies = {}
     loops = []
@@ -83,6 +102,11 @@ def _function_entries(function, scope_alignment):
         definition = DEFINITION_RE.match(line)
         value, op = (definition[1], definition[3]) if definition else (None, line)
         operands = SSA_TOKEN_RE.findall(op)
+        # MLIR permits reuse of the same printed SSA name in sibling regions.
+        if line.startswith("}") and scopes:
+            aliases = scopes.pop()
+        if line.endswith("{"):
+            scopes.append(aliases.copy())
         next_depth = depth + line.count("{") - line.count("}")
         if next_depth > depth and _LOOP.match(op):
             open_loops.append((index, next_depth))
@@ -98,9 +122,10 @@ def _function_entries(function, scope_alignment):
             element_bits = 16 if dtype == "bf16" else int(dtype[1:])
             size_bits = math.prod(int(dim) for dim in shape.split("x") if dim) * element_bits
             alignment = _ALIGNMENT.search(op)
-            allocations[value] = (index, (size_bits + 7) // 8,
-                                  math.lcm(scope_alignment, int(alignment[1])) if alignment else scope_alignment)
-            aliases[value] = value
+            unique = value if value not in allocations else f"{value}@{index}"
+            allocations[unique] = (index, (size_bits + 7) // 8,
+                                   math.lcm(scope_alignment, int(alignment[1])) if alignment else scope_alignment)
+            aliases[value] = unique
         elif definition and op.startswith(_VIEWS) and operands and operands[0] in aliases:
             aliases[value] = aliases[operands[0]]
         elif op.startswith("annotation.mark "):
@@ -155,4 +180,5 @@ def estimate_preplan_ub(ir, *, expected_target=None, disable_ordinary_multibuffe
     ]
     peak = max(plan.predicted_peak_bytes for plan in plans)
     verdict = "estimated_over_budget" if peak > hardware.capacity_bytes else "estimated_within_budget"
-    return PreplanUbEstimate(hardware, peak, max(plan.no_reuse_required_bytes for plan in plans), verdict)
+    return PreplanUbEstimate(hardware, peak, max(plan.no_reuse_required_bytes for plan in plans), verdict,
+                             functions=tuple(map(tuple, functions)))

@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Compiler-confirmed UB overflow recovery for legacy Ascend 910B."""
+"""UB option constraints and compiler-confirmed overflow recovery."""
 
 import itertools
 import re
@@ -21,9 +21,14 @@ _VENDOR_CHANGE = re.compile(r"set ([\w-]+) to (true|false)(?: \(due to [^)]+\))?
 
 
 def a2_ub_recovery_options(arch, explicit_options):
-    """Select mutable vendor options without overriding a launch constraint."""
+    """Limit post-failure compiler retries to the legacy recovery path."""
     if not arch.lower().startswith("ascend910b"):
         return ()
+    return adjustable_ub_options(explicit_options)
+
+
+def adjustable_ub_options(explicit_options):
+    """Select mutable options without overriding a launch constraint."""
     locked = set(explicit_options)
     if locked & {
             "num_stages", "multibuffer_mode", "limit_auto_multi_buffer_only_for_local_buffer",
