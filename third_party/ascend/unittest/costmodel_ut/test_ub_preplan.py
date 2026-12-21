@@ -18,6 +18,67 @@ def preplan_ir(target, capacity_bits, alignment_bits):
 
 class PreplanUbTest(unittest.TestCase):
 
+    def test_regbase_snapshot_selection_and_sibling_allocations(self):
+        from third_party.ascend.costmodel.ub.preplan import select_ub_snapshot
+        ir = preplan_ir("Ascend950PR", 1024, 256)
+        header = "// -----// IR Dump Before PlanMemoryRegBase (hivm-plan-memory-regbase)\n"
+        log = header + ir + "\n" + header + ir.replace("33xi8", "65xi8")
+        self.assertIn("65xi8", select_ub_snapshot(log))
+        self.assertIsNone(select_ub_snapshot(log + "\nretrying compilation"))
+        ir = ir.replace(
+            "    return", """    scf.if %cond {
+      %t = memref.alloc() : memref<1024xi8, #hivm.address_space<ub>>
+    } else {
+      %t = memref.alloc() : memref<1xi8, #hivm.address_space<ub>>
+    }
+    return""")
+        model = estimate_preplan_ub(ir)
+        self.assertEqual([e.size_bytes for e in model.functions[0]], [33, 15, 1024, 1])
+
+    def test_a5_resolution_and_conditional_dynamic(self):
+        from third_party.ascend.costmodel.ub import parameters as p
+        self.assertEqual(len(set(p.FIELDS)), 20)
+        opts = {p.SIDE: "only-cube", p.WORKSPACE: 4, p.VF: "ub-aware-op", p.MERGE: 1, p.INACTIVE[0]: 4}
+        branches = p.resolve_a5_options(opts)["conditional"]
+        self.assertEqual(branches["applied"]["workspace"], 0)
+        self.assertEqual(branches["applied"]["slots"], (3, 2, 1))
+        self.assertEqual(branches["fallback"]["mix_mode"]["gm"], 4)
+        self.assertEqual(branches["fallback"]["mix_mode"]["ub"], 1)
+        self.assertEqual(branches["fallback"]["merge"], 0)
+        self.assertIn(p.INACTIVE[0], branches["fallback"]["ignored"])
+        for stage, auto in ((1, False), (2, True), (3, True)):
+            self.assertEqual(p.resolve_a5_options({p.DYNAMIC: False, p.STAGES: stage})["automatic"], auto)
+        mode = dict(gm=2, l1=2, l0c=1, ub=2)
+        mixed = p.resolve_a5_options({**opts, p.MODE: mode}, dynamic_applied=False)
+        self.assertEqual(mixed["workspace"], 2)
+        self.assertEqual(mixed["mix_mode"], mode)
+        self.assertIn(p.SIDE, mixed["ignored"])
+        with self.assertRaises(ValueError):
+            p.resolve_a5_options({p.STAGES: 2, p.MODE: mode})
+
+    def test_a5_space_and_projection(self):
+        from third_party.ascend.costmodel.ub import parameters as p
+        flags = tuple(p.FLAGS.values())
+        cases = list(p.a5_variants({}, (), flags, "mix", exhaustive=True))
+        self.assertEqual(len({c[p.MODE] for c in cases if p.MODE in c}), 16)
+        self.assertEqual(len(cases), len({tuple(sorted(c.items())) for c in cases}))
+        for c in cases:
+            self.assertFalse(set((*p.INACTIVE, p.MERGE, p.SYNC)).intersection(c))
+            if p.MODE in c:
+                self.assertIsNone(c[p.STAGES])
+                self.assertNotIn(p.WORKSPACE, c)
+                if dict(c[p.MODE])["gm"] > 1:
+                    self.assertFalse(c[p.DYNAMIC])
+            if c.get(p.DYNAMIC) is False:
+                self.assertFalse(set(p.SLOTS).intersection(c))
+        ir = preplan_ir("Ascend950PR", 1024, 256)
+        est, policy = p.estimate_candidate(ir, {p.DYNAMIC: False, p.STAGES: 1}, expected_target="Ascend950PR")
+        self.assertFalse(policy["automatic"])
+        self.assertEqual(est.estimated_peak_bytes, 192)
+        self.assertEqual(p.project_ub_copies(est, 1), 128)
+        self.assertEqual(p.project_ub_copies(est, 2), 192)
+        self.assertEqual(est.functions[0][0].fixed_count, 2)
+
     def test_capacity_alignment_and_multibuffer_come_from_ir_for_any_target(self):
         a2 = estimate_preplan_ub(preplan_ir("Ascend910B2", 1024, 256))
         other = estimate_preplan_ub(preplan_ir("AnotherNPU", 2048, 128))

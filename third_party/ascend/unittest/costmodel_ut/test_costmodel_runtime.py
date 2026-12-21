@@ -153,7 +153,64 @@ class CostmodelRuntimeTest(unittest.TestCase):
         self.assertEqual(self.cm._target_ub_coordinates(opts),
                          ("ordinary", 2, 2, {"num_stages", "a2_ub_recovery_options"}))
         opts.target_arch = "Ascend950PR"
+        self.assertEqual(self.cm._target_ub_coordinates(opts),
+                         ("ordinary", 2, 2, {"num_stages", "a2_ub_recovery_options"}))
+
+    def test_automatic_ub_preserves_options_outside_dynamic_delta_model(self):
+        opts = types.SimpleNamespace(ir_override=None, enable_tla_mode=False, is_pure_simt=False,
+                                     enable_dynamic_cv_pipeline=True, vf_merge_level=1, multibuffer=True,
+                                     multibuffer_mode=None, num_stages=3)
         self.assertIsNone(self.cm._target_ub_coordinates(opts))
+        self.assertEqual(self.cm._target_ub_coordinates(opts, automatic_ub=True), ("preplan", None, None, set()))
+        opts.is_pure_simt = True
+        self.assertIsNone(self.cm._target_ub_coordinates(opts, automatic_ub=True))
+
+    def test_automatic_ub_uses_actual_preplan_capacity_for_both_compiler_paths(self):
+        # Load the real probe and model without importing the NPU driver.
+        package = types.ModuleType("triton.backends.ascend")
+        root = Path(self.cm.__file__).resolve().parents[1]
+        package.__path__ = [str(root), str(root.parent)]
+        with patch.dict(sys.modules, {package.__name__: package}):
+            spec = importlib.util.spec_from_file_location(package.__name__ + ".runtime.costmodel_runtime",
+                                                          self.cm.__file__)
+            runtime = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(runtime)
+            from triton.backends.ascend.ub_probe import active_ub_probe
+
+            def run(*, warmup, target, suffix, copies):
+                self.assertTrue(warmup)
+                ir = f'''// -----// IR Dump Before PlanMemory (hivm-plan-memory{suffix})
+module attributes {{hacc.target = #hacc.target<"{target}">,
+  #dlti.dl_entry<"UB_SIZE", 768 : i32>, #dlti.dl_entry<"UB_ALIGN_SIZE", 256 : i32>}} {{
+  func.func @kernel() {{
+    %a = memref.alloc() : memref<33xi8, #hivm.address_space<ub>>
+    annotation.mark %a {{hivm.multi_buffer = {copies} : i32}} : memref<33xi8, #hivm.address_space<ub>>
+    return
+  }}
+}}'''
+                active_ub_probe()["result"] = types.SimpleNamespace(returncode=0, stdout=b"", stderr=ir.encode())
+
+            for target, suffix in (("Ascend910B2", ""), ("Ascend950PR", "-regbase")):
+                fn = types.SimpleNamespace(run=run)
+                request = (fn, (), dict(target=target, suffix=suffix, copies=2))
+                groups = {(target, "ordinary"): [
+                              dict(config="on", ub_coordinates=2, ub_anchor=request, ub_request=request),
+                              dict(config="off", ub_coordinates=1, ub_request=request)
+                          ]}
+                self.assertEqual(runtime._estimate_target_ub_groups(groups), ({"on": 128, "off": 64}, 96))
+                if suffix:
+                    items = groups[(target, "ordinary")]
+                    self.assertEqual(runtime._estimate_target_ub_groups({(target, "copies"): items}),
+                                     ({"on": 128, "off": 64}, 96))
+                    plain = (fn, (), dict(target=target, suffix=suffix, copies=1))
+                    unmarked = [
+                        dict(config="on", ub_coordinates=2, ub_anchor=plain, ub_request=plain),
+                        dict(config="off", ub_coordinates=1, ub_request=plain)
+                    ]
+                    self.assertEqual(runtime._estimate_target_ub_groups({(target, "copies"): unmarked}),
+                                     ({"on": 64, "off": 64}, 96))
+                groups = {(target, "preplan"): [dict(config="single", ub_coordinates=None, ub_request=request)]}
+                self.assertEqual(runtime._estimate_target_ub_groups(groups), ({"single": 128}, 96))
 
     def test_model_pruning_keeps_equivalent_candidates_and_orders_fallback(self):
         configs = ["wide", "fast", "same", "unscored", "slow"]
