@@ -2173,11 +2173,12 @@ class AutoTilingTuner(Autotuner):
         return {cfg: run_fns[cfg] for cfg in valid_configs}
 
     def _automatic_ub_search_key(self, kwargs):
-        if (self.costmodel_options is not None or self.enable_ubtuner or self.user_defined_pre_hook
-                or self.user_defined_post_hook or knobs.compilation.override
-                or knobs.runtime.add_stages_inspection_hook is not None or kwargs.get("compile_mode") == "simt_only"
-                or kwargs.get("ir_override") or kwargs.get("block_batching_factor") not in (None, 1)
-                or kwargs.get("multibuffer_mode") is not None or kwargs.get("num_stages") is not None):
+        # Search space depends on the launch and compiler, independently of model selection.
+        if (self.enable_ubtuner or self.user_defined_pre_hook or self.user_defined_post_hook
+                or knobs.compilation.override or knobs.runtime.add_stages_inspection_hook is not None
+                or kwargs.get("compile_mode") == "simt_only" or kwargs.get("ir_override")
+                or kwargs.get("block_batching_factor") not in (None, 1) or kwargs.get("multibuffer_mode") is not None
+                or kwargs.get("num_stages") is not None):
             return None
         fn = self.fn
         while isinstance(fn, triton.runtime.Heuristics):
@@ -2225,10 +2226,18 @@ class AutoTilingTuner(Autotuner):
         return target.arch, capabilities, launch_options
 
     def prune_configs(self, kwargs, *, automatic_ub=True):
-        configs = super().prune_configs(kwargs)
+        configs = self._early_prune_configs(kwargs)
         search = getattr(self, "_automatic_ub_search", None) if automatic_ub else None
-        if search is None or any(config.pre_hook for config in configs):
-            return configs
+        policy = self.costmodel_options
+        expanded = search is not None and not any(config.pre_hook for config in configs)
+        if expanded:
+            configs = self._expand_costmodel_configs(configs, kwargs, search)
+            if policy is None and self.perf_model is None:
+                policy = {"enable_ub": True, "enable_perf": False}
+        configs = self._apply_costmodel(configs, kwargs, policy)
+        return self._prune_by_perf_model(configs, kwargs, expanded=expanded)
+
+    def _expand_costmodel_configs(self, configs, kwargs, search):
         _, capabilities, _ = search
         kind = None
         if len(capabilities) > 2:
@@ -2243,17 +2252,7 @@ class AutoTilingTuner(Autotuner):
         expanded = _expand_automatic_ub_configs(configs, kwargs, self._raw_config_hints, capabilities, kind)
         if getattr(self, "_user_config_diagnostics", None) is not None:
             self._user_config_diagnostics.reset_configs(expanded)
-        from triton.compiler.compiler import make_backend
-
-        try:
-            backend = make_backend(triton.runtime.driver.active.get_current_target())
-            primary, self._costmodel_fallback_configs = backend.prune_configs_by_costmodel(
-                self.fn, expanded, self.nargs, kwargs, {"automatic_ub": True})
-        except Exception as error:
-            warnings.warn(f"Automatic UB filtering failed: {error}. Benchmarking expanded candidates.", RuntimeWarning,
-                          stacklevel=2)
-            return expanded
-        return primary
+        return expanded
 
     def generate_key_and_configs(self, *args, **kwargs):
         self.nargs = dict(zip(self.arg_names, args))
@@ -2306,6 +2305,8 @@ class AutoTilingTuner(Autotuner):
                 ("costmodel_ub", (kwargs["autotune_ub_budget_bytes"], self.costmodel_options.get("ub_margin_bytes", 0),
                                   kwargs.get("autotune_ub_vf_merge_level"), str(self.costmodel_options["top_k"]),
                                   str(self.costmodel_options.get("hardware_config") or ""))))
+        if policy := getattr(self, "costmodel_options", None):
+            key.append(("costmodel", tuple(sorted((name, repr(value)) for name, value in policy.items()))))
         self._automatic_ub_search = self._automatic_ub_search_key(kwargs)
         if self._automatic_ub_search is not None:
             key.append(("automatic_ub", self._automatic_ub_search))
@@ -2497,6 +2498,8 @@ class AutoTilingTuner(Autotuner):
                 key_names.append("multibuffer_mode")
             if budget_enabled:
                 key_names.append("costmodel_ub")
+            if getattr(self, "costmodel_options", None):
+                key_names.append("costmodel")
             if self._automatic_ub_search is not None:
                 key_names.append("automatic_ub")
             key_fields = ", ".join(f"{name}={value[1]!r}" if isinstance(value, tuple) and len(value) == 2
@@ -3232,6 +3235,9 @@ def autotune(configs, key, prune_configs_by=None, reset_to_zero=None, restore_va
     :type key: list[str]
     :param prune_configs_by: a dict of functions that are used to prune configs, fields:
         'perf_model': performance model used to predicate running time with different configs, returns running time
+        'costmodel': Ascend policy with independent enable_ub and enable_perf switches.
+            All modes expand supported compiler options before filtering.
+            top_k under costmodel applies to performance ranking after UB filtering.
         'top_k': number of configs to bench
         'early_config_prune'(optional): a function used to do early prune (eg, num_stages). It takes configs:List[Config] as its input, and returns pruned configs.
     :param reset_to_zero: a list of argument names whose value will be reset to zero before evaluating any configs.

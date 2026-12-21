@@ -64,8 +64,9 @@ def exercise_budget(plan_ir):
 
     for top_k, actual_peaks, expected_measurements, expected_winner, expected_anchors in (
         (1, {1: 65536, 2: 70016, 3: 78720}, [2], 2, [1]),
-        (1, {1: 65536, 2: 75000, 3: 70000}, [1, 3], 3, [1]),
-        (1.0, {1: 65536, 2: 75000, 3: 70000}, [3, 1], 3, []),
+            # The model rejects d=3 even when its actual peak is low. A failed d=2 can only fall back to d=1.
+        (1, {1: 65536, 2: 75000, 3: 70000}, [1], 1, [1]),
+        (1.0, {1: 65536, 2: 75000, 3: 70000}, [1], 1, [1]),
     ):
         measured.clear()
         if expected_anchors:
@@ -85,7 +86,9 @@ def exercise_budget(plan_ir):
             metadata = SimpleNamespace(autotune_ub_peak_bits=peak_bits, autotune_ub_plan_ir=plan_ir)
             return SimpleNamespace(d=d, metadata=metadata)
 
-        with patch.object(cm, "costmodel_bench", score), patch.object(add.fn, "run", compile_and_run):
+        # Keep this fixed three-point fixture independent of host compiler capabilities.
+        with patch.object(add, "_automatic_ub_search_key", return_value=None), \
+                patch.object(cm, "costmodel_bench", score), patch.object(add.fn, "run", compile_and_run):
             assert add[(1, )](*tensors, 512).d == expected_winner
             assert measured == expected_measurements, measured
             assert anchors == expected_anchors, anchors

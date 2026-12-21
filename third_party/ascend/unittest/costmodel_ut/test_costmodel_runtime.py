@@ -69,13 +69,13 @@ class CostmodelRuntimeTest(unittest.TestCase):
         self.assertAlmostEqual(self.cm.parse_latency("Estimated Time: 3.25 us"), 3.25)
         self.assertEqual(self.cm.parse_latency("noise"), float("inf"))
 
-    def test_ub_budget_prefers_feasible_candidates_and_keeps_fallback(self):
+    def test_ub_budget_excludes_overflow_from_both_lists(self):
         configs = ["fast_over_budget", "feasible", "unknown", "slow_feasible"]
         scores = dict(zip(configs, [1., 2., 3., 4.]))
         estimates = {"fast_over_budget": 2000, "feasible": 960, "slow_feasible": 900}
         primary, fallback = self.cm.select_ub_budgeted_configs(configs, scores, {}, 2, estimates, 1024, 32)
         self.assertEqual(primary, ["feasible", "unknown"])
-        self.assertEqual(fallback, ["slow_feasible", "fast_over_budget"])
+        self.assertEqual(fallback, ["slow_feasible"])
 
     def test_target_ub_estimates_drive_shortlist_without_a_user_budget(self):
         configs = ["fast", "fits", "unknown"]
@@ -89,7 +89,7 @@ class CostmodelRuntimeTest(unittest.TestCase):
                 patch.object(self.cm, "_estimate_target_ub_groups", return_value=({"fast": 220, "fits": 100}, 192)) as probe:
             primary, fallback = self.cm.prune_configs_by_costmodel(backend, None, configs, {}, {}, {"top_k": 1})
         self.assertEqual(primary, ["fits"])
-        self.assertEqual(fallback, ["unknown", "fast"])
+        self.assertEqual(fallback, ["unknown"])
         probe.assert_called_once_with({"same": [prepared[config] for config in configs]})
 
     def test_target_ub_selection_can_run_without_a_ttir_timing_profile(self):
@@ -98,20 +98,76 @@ class CostmodelRuntimeTest(unittest.TestCase):
         with patch.object(self.cm, "_materialize_costmodel_input", return_value=item), \
                 patch.object(self.cm, "costmodel_bench") as score, \
                 patch.object(self.cm, "_estimate_target_ub_groups", return_value=({"large": 220, "small": 100}, 192)):
-            result = self.cm.prune_configs_by_costmodel(backend, None, ["large", "small"], {}, {}, {"top_k": 1})
-        self.assertEqual(result, (["small"], ["large"]))
+            with self.assertWarnsRegex(RuntimeWarning, "TTIR timing unavailable"):
+                result = self.cm.prune_configs_by_costmodel(backend, None, ["large", "small", "other"], {}, {},
+                                                            {"top_k": 1})
+        self.assertEqual(result, (["small", "other"], []))
         score.assert_not_called()
 
-    def test_automatic_ub_faults_are_deferred_without_a_performance_profile(self):
+    def test_ub_only_excludes_overflow_without_a_performance_profile(self):
         configs = ["overflow", "unknown", "fits"]
         prepared = {"ttir": "module {}", "arg_bindings": "", "compile_params": "", "target_ub_group": "same"}
         backend = types.SimpleNamespace(target=types.SimpleNamespace(arch="Ascend910B2"))
         with patch.object(self.cm, "_materialize_costmodel_input", return_value=prepared), \
                 patch.object(self.cm, "resolve_autotune_hardware_config") as profile, \
+                patch.object(self.cm, "costmodel_bench") as score, \
                 patch.object(self.cm, "_estimate_target_ub_groups", return_value=({"overflow": 193, "fits": 192}, 192)):
-            self.assertEqual(self.cm.prune_configs_by_costmodel(backend, None, configs, {}, {}, {"automatic_ub": True}),
-                             (["unknown", "fits"], ["overflow"]))
+            policy = {"enable_ub": True, "enable_perf": False, "top_k": 1}
+            self.assertEqual(self.cm.prune_configs_by_costmodel(backend, None, configs, {}, {}, policy),
+                             (["unknown", "fits"], []))
         profile.assert_not_called()
+        score.assert_not_called()
+
+    def test_joint_model_scores_only_survivors_and_uses_their_count(self):
+        configs = ["bad1", "a", "bad2", "b", "bad3", "c", "d"]
+        backend = types.SimpleNamespace(target=types.SimpleNamespace(arch="Ascend950PR"))
+        events = []
+
+        def prepare(_, config, *args):
+            return dict(ttir=config, arg_bindings="", compile_params="", target_ub_group="same")
+
+        def estimate(groups):
+            events.append("UB")
+            return {c: 193 if c.startswith("bad") else 192 for c in configs}, 192
+
+        def score(item):
+            events.append(item["ttir"])
+            return None, "dbac".index(item["ttir"]) + 1
+
+        with patch.object(self.cm, "_materialize_costmodel_input", side_effect=prepare) as frontend, \
+                patch.object(self.cm, "_estimate_target_ub_groups", side_effect=estimate), \
+                patch.object(self.cm, "costmodel_bench", side_effect=score):
+            result = self.cm.prune_configs_by_costmodel(backend, None, configs, {}, {}, {"top_k": 0.5})
+        self.assertEqual(frontend.call_count, len(configs))
+        self.assertEqual(events, ["UB", "a", "b", "c", "d"])
+        self.assertEqual(result, (["d", "b"], ["a", "c"]))
+
+    def test_perf_only_never_probes_ub_and_disabled_skips_frontend(self):
+        configs = ["a", "b"]
+        backend = types.SimpleNamespace(target=types.SimpleNamespace(arch="Ascend950PR"))
+        policy = {"enable_ub": False, "enable_perf": False, "top_k": 1}
+        with patch.object(self.cm, "_materialize_costmodel_input", side_effect=lambda _, c, *args: dict(
+                ttir=c, arg_bindings="", compile_params="")) as frontend, \
+                patch.object(self.cm, "_estimate_target_ub_groups") as probe, \
+                patch.object(self.cm, "_estimate_ub_groups") as anchors, \
+                patch.object(self.cm, "costmodel_bench", side_effect=[(None, 2), (None, 1)]):
+            self.assertEqual(self.cm.prune_configs_by_costmodel(backend, None, configs, {}, {}, policy), (configs, []))
+            frontend.assert_not_called()
+            policy["enable_perf"] = True
+            result = self.cm.prune_configs_by_costmodel(backend, None, configs, {}, {}, policy)
+        self.assertEqual(result, (["b"], ["a"]))
+        probe.assert_not_called()
+        anchors.assert_not_called()
+
+    def test_ub_applies_even_at_full_ratio_and_for_single_candidate(self):
+        policy = {"top_k": 1.0, "ub_budget_bytes": 100, "ub_margin_bytes": 1}
+        with patch.object(self.cm, "_materialize_costmodel_input", return_value={"ub_group": "same"}), \
+                patch.object(self.cm, "_estimate_ub_groups", return_value={"over": 102, "near": 101}), \
+                patch.object(self.cm, "costmodel_bench") as score:
+            self.assertEqual(self.cm.prune_configs_by_costmodel(None, None, ["over"], {}, {}, policy), ([], []))
+            result = self.cm.prune_configs_by_costmodel(None, None, ["over", "near", "unknown"], {}, {}, policy)
+        self.assertEqual(result, (["near", "unknown"], []))
+        score.assert_not_called()
 
     def test_automatic_ub_retains_every_candidate_when_capacity_is_unknown(self):
         configs = ["a", "b"]

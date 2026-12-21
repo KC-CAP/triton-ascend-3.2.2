@@ -23,10 +23,10 @@ config, latency_us = costmodel_bench({
 
 The pipeline uses vTriton's [TileMix](https://github.com/tilesim/vTriton/pull/44), [workspace multibuffer](https://github.com/tilesim/vTriton/pull/46) and [DynamicCV](https://github.com/tilesim/vTriton/pull/54) adjustments when eligible. To enable DynamicCV segment scheduling, set `ASCEND_COSTMODEL_DYNAMIC_CV_SEGMENT_DAG_MODEL=1` and pass `enable_dynamic_cv_pipeline=true,compile_on_910_95=true,intra_cache_num=3,inter_cache_num=1,load_cache_num=1`. For model selection and skip diagnostics use `run_costmodel` with a `compile-params=...` option.
 
-## Autotune with the TTIR model
+## Autotune with UB and TTIR models
 
-Add the opt-in policy to an existing autotuned kernel. The example retains at
-least 25% of the candidates that pass early pruning.
+Both `autotune` and `max_autotune` accept a `costmodel` policy. This example
+targets 25% of the candidates remaining after UB filtering.
 
 ```python
 from triton.backends.ascend.testing import do_bench_npu
@@ -34,7 +34,7 @@ from triton.backends.ascend.testing import do_bench_npu
 @triton.autotune(
     configs=configs,
     key=["n_elements"],
-    prune_configs_by={"costmodel": {"top_k": 0.25}},
+    prune_configs_by={"costmodel": {"enable_ub": True, "enable_perf": True, "top_k": 0.25}},
     do_bench=lambda fn, quantiles: do_bench_npu(fn),
 )
 @triton.jit
@@ -42,12 +42,30 @@ def kernel(...):
     ...
 ```
 
+| Policy | UB filter | TTIR ranking | Automatic compiler option expansion |
+| --- | --- | --- | --- |
+| Omitted, supported default path without a custom scorer | On | Off | On |
+| `False` | Off | Off | On |
+| `True` or `{"top_k": 0.25}` | On | On | On |
+| `{"enable_perf": False}` | On | Off | On |
+| `{"enable_ub": False}` | Off | On | On |
+| `{"enable_ub": False, "enable_perf": False}` | Off | Off | On |
+
+All modes expand the same supported compiler options, including the baseline
+with both models disabled. Expansion respects compiler capabilities, explicit
+parameter values and the existing launch constraints.
+The original `early_config_prune` runs before this expansion. A custom
+`perf_model` can rank the expanded pool. To combine it with UB filtering,
+set `enable_perf=False` and use the outer `top_k` for the custom scorer.
+
 On an autotune cache miss TA uses the launch binder to build optimized TTIR and
 binds runtime scalars and grid dimensions. The scoring request includes the
 candidate's TileMix, workspace and DynamicCV settings. Candidates with equivalent
 model inputs stay together, so this can retain more than the nominal budget.
-An integer `top_k` sets a candidate count. The existing `early_config_prune`
-can be used with this policy. The existing `perf_model` is an alternative scorer.
+An integer `top_k` sets a candidate count. A fraction applies to the remaining
+pool, rounded up. With `enable_perf=False` or enough slots for the whole pool,
+TA skips timing model calls. UB-only mode still uses frontend IR and may
+compile anchors or collect per-candidate planning IR.
 
 The runtime selects a shipped profile for recognized 910B and A5/David targets,
 or uses `hardware_config` in the policy. A5 starts with the David V100 profile
@@ -57,9 +75,9 @@ failures leave candidates available for benchmarking. If the primary shortlist
 produces no usable measurement, the tuner retries the remaining candidates.
 The final config is selected by the active benchmarker.
 
-For a full-search comparison run the same workload without the costmodel
-policy in a separate process with an isolated compilation cache. Include TTIR
-generation, model scoring and fallback in the tuning wall time.
+For a full-search comparison disable both models and keep expansion identical.
+Use an isolated cache for each run, verify the candidate identities and include
+TTIR generation, anchor compilation, scoring and fallback in the tuning wall time.
 
 ## Automatic UB capacity in a cost-model shortlist
 
@@ -67,9 +85,7 @@ On Ascend 910B, the Ascend `autotune` and `max_autotune` entry points can use
 the UB model with the existing tiling configs alone. TA keeps the base choices
 and expands the supported compiler options that the caller leaves adjustable.
 For ordinary buffering, this can add a single-stage candidate and toggle UB
-saving. The default policy sends candidates that fit or lack a prediction to
-benchmarking. It retains predicted overflows for fallback. Explicit cost-model
-policies continue to use their configured search rules.
+saving. On A5, TA can expand supported CV, multibuffer and VF options.
 
 On an Ascend cost-model shortlist without a software `ub_budget_bytes`
 override, TA can read the effective UB limit and alignment from the compiler
@@ -86,11 +102,10 @@ TTIR, runtime bindings and other compilation options.
   from the anchor compile. AIV sub-block binding must be visible in the
   planning IR before its incremental estimates are used.
 
-Estimates prioritize the shortlist. The compiler confirms candidates that
-reach benchmarking, and postponed candidates remain available for fallback.
-A missing snapshot or inconsistent hardware information leaves the regular
-ranking available. An anchor can run through full vendor compilation. Count
-anchor compiles and scoring time when measuring the search cost.
+Predicted overflows are excluded before scoring and never enter fallback.
+If the model rejects every candidate the tuner raises an error. Missing
+snapshots or inconsistent limits leave candidates eligible with unknown UB.
+Report unknowns separately when measuring prediction accuracy.
 
 ## Autotune within a UB budget on A5
 
@@ -131,18 +146,16 @@ matching candidates the compiler also disables VF operand substitution to match
 that profile. Other A5 vector or mixed candidates use their normal compilation
 settings and their BiSheng UB reports still enforce the budget.
 
-Within-budget estimates receive priority in the TTIR ranking. A shortlist of
-at least two reserves one slot for candidates whose estimate is missing or
-within the configured margin of the budget, when one is available. Candidates
-with a predicted excess stay available for fallback. TA checks the peak reported
-by BiSheng for every compiled candidate before benchmarking, including fallback.
+For this explicit software budget the UB gate excludes estimates above
+`ub_budget_bytes + ub_margin_bytes` (default margin zero). TA still checks the
+peak reported by BiSheng during normal compilation against the original budget.
 A candidate with a missing compiler UB report or a reported peak above budget is ineligible.
-The eligible candidate with the best measured time wins. `top_k=1.0` compiles and
-validates the full search, then measures all eligible candidates.
+The eligible candidate with the best measured time wins. `top_k=1.0` skips
+performance ranking and preserves the UB filter.
 Candidates that differ only in ordinary UB multibuffer count can receive the same
 TTIR score. Their UB predictions can still affect which candidates are measured.
 
-For validation, compare shortlist mode with `top_k=1.0` at the same budget and
+For a ranking-only comparison, compare shortlist mode with `top_k=1.0` at the same budget and
 compiler settings. Report selection regret against the fastest eligible candidate,
 compiled and measured candidate counts, and end-to-end autotune time including
 baseline compilation. See the handoff runner below.

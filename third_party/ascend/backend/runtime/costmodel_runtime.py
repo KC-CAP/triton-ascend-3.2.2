@@ -316,7 +316,7 @@ def _target_ub_coordinates(options, automatic_ub=False):
     return None
 
 
-def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardware_config, automatic_ub=False):
+def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, enable_ub, enable_perf):
     """Run the real launch binder and frontend stages through optimized TTIR."""
     from triton import knobs
     from triton._C.libtriton import ir
@@ -387,10 +387,11 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardwar
     item = {
         "config": config,
         "ttir": ttir,
-        "hardware_config": hardware_config,
         "arg_bindings": ",".join(f"{name}={value}" for name, value in bindings.items()),
-        "compile_params": costmodel_compile_params(options),
+        "compile_params": costmodel_compile_params(options) if enable_perf else "",
     }
+    if not enable_ub:
+        return item
     if use_ub_budget and (coords := ub_model_coordinates(options)) is not None:
         fixed_options = tuple((name, repr(value))
                               for name, value in sorted(vars(options).items())
@@ -400,7 +401,7 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardwar
         if coords == (1, 1):
             item["ub_anchor"] = (fn, tuple(named_args.values()), {**kwargs, "grid": launch_grid})
     elif not use_ub_budget and not knobs.compilation.override and knobs.runtime.add_stages_inspection_hook is None:
-        if family := _target_ub_coordinates(options, automatic_ub):
+        if family := _target_ub_coordinates(options, automatic_ub=True):
             strategy, coords, anchor_coords, varied = family
             fixed_options = tuple(
                 (name, repr(value)) for name, value in sorted(vars(options).items()) if name not in varied)
@@ -410,13 +411,16 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, hardwar
             request = (fn, tuple(named_args.values()), {**kwargs, "grid": launch_grid})
             if coords == anchor_coords:
                 item["ub_anchor"] = request
-            if automatic_ub:
-                item["ub_request"] = request
+            item["ub_request"] = request
     return item
 
 
+def _shortlist_size(configs, top_k):
+    return min(len(configs), math.ceil(len(configs) * top_k) if isinstance(top_k, float) else top_k)
+
+
 def select_costmodel_configs(configs, scores, equivalence_keys, top_k):
-    keep = min(len(configs), math.ceil(len(configs) * top_k) if isinstance(top_k, float) else top_k)
+    keep = _shortlist_size(configs, top_k)
     groups = {}
     for config in configs:
         score = scores.get(config, math.inf)
@@ -434,31 +438,18 @@ def select_costmodel_configs(configs, scores, equivalence_keys, top_k):
     return primary + unscored[:remaining], fallback + unscored[remaining:]
 
 
+def _filter_ub_configs(configs, estimates, budget, margin):
+    # Unknown and near-limit estimates stay eligible. Excluded configurations
+    # must never enter the performance shortlist or its fallback.
+    if budget is None:
+        return configs
+    return [config for config in configs if (peak := estimates.get(config)) is None or peak <= budget + margin]
+
+
 def select_ub_budgeted_configs(configs, scores, equivalence_keys, top_k, estimates, budget, margin):
-    if not estimates:
-        return select_costmodel_configs(configs, scores, equivalence_keys, top_k)
-    keep = min(len(configs), math.ceil(len(configs) * top_k) if isinstance(top_k, float) else top_k)
-    feasible, uncertain, over = [], [], []
-    for config in configs:
-        peak = estimates.get(config)
-        if peak is None:
-            uncertain.append(config)
-        elif peak + margin <= budget:
-            feasible.append(config)
-        elif peak - margin > budget:
-            over.append(config)
-        else:
-            uncertain.append(config)
-    feasible, uncertain, over = (select_costmodel_configs(group, scores, equivalence_keys, len(group))[0]
-                                 for group in (feasible, uncertain, over))
-    # Give an unknown or near-budget candidate a verification slot when possible.
-    feasible_slots = keep - bool(uncertain and keep > 1)
-    primary = feasible[:feasible_slots]
-    uncertain_slots = keep - len(primary)
-    primary += uncertain[:uncertain_slots]
-    available = feasible[feasible_slots:] + uncertain[uncertain_slots:] + over
-    remaining = keep - len(primary)
-    return primary + available[:remaining], available[remaining:]
+    """Select from precomputed scores using the same UB gate as online tuning."""
+    eligible = _filter_ub_configs(configs, estimates, budget, margin)
+    return select_costmodel_configs(eligible, scores, equivalence_keys, top_k)
 
 
 def _estimate_ub_groups(groups):
@@ -637,46 +628,48 @@ def _estimate_target_ub_groups(groups):
 
 
 def prune_configs_by_costmodel(backend, fn, configs, named_args, runtime_kwargs, policy):
-    automatic_ub = policy.get("automatic_ub", False)
-    top_k = 1.0 if automatic_ub else policy["top_k"]
-    keep = math.ceil(len(configs) * top_k) if isinstance(top_k, float) else top_k
-    if len(configs) <= 1 or (not automatic_ub and keep >= len(configs)):
+    """Share the frontend, apply UB once, then rank only the remaining candidates."""
+    enable_ub = policy.get("enable_ub", True)
+    enable_perf = policy.get("enable_perf", not policy.get("automatic_ub", False))
+    top_k = policy.get("top_k", 0.25)
+    if not enable_ub and (not enable_perf or _shortlist_size(configs, top_k) == len(configs)):
         return configs, []
-    configured_profile = policy.get("hardware_config", "")
-    profile = None
-    if not automatic_ub:
-        try:
-            profile = resolve_autotune_hardware_config(backend.target.arch, configured_profile)
-        except ValueError:
-            if configured_profile:
-                raise
-            # An unavailable TTIR timing profile does not prevent observing the compiler's UB capacity.
-    scores, keys, groups = {}, {}, {}
+
+    items, groups = {}, {}
     budget = policy.get("ub_budget_bytes")
+    group_key = "ub_group" if budget is not None else "target_ub_group"
     for config in configs:
         try:
-            item = _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, profile, automatic_ub)
-            if budget is not None and "ub_group" in item:
-                groups.setdefault(item["ub_group"], []).append(item)
-            elif budget is None and "target_ub_group" in item:
-                groups.setdefault(item["target_ub_group"], []).append(item)
-            if profile is not None:
-                _, scores[config] = costmodel_bench(item)
-            keys[config] = (item["ttir"], item["arg_bindings"], item["compile_params"])
+            item = _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, enable_ub, enable_perf)
+            items[config] = item
+            if enable_ub and group_key in item:
+                groups.setdefault(item[group_key], []).append(item)
         except Exception as error:
             _warn_costmodel(f"failed to prepare config {config}: {error}")
-    if budget is not None:
-        estimates = _estimate_ub_groups(groups)
-        return select_ub_budgeted_configs(configs, scores, keys, top_k, estimates, budget,
-                                          policy.get("ub_margin_bytes", 0))
-    estimates, capacity = _estimate_target_ub_groups(groups)
-    if automatic_ub:
-        if capacity is None:
-            return configs, []
-        primary, fallback = [], []
-        for config in configs:
-            (fallback if estimates.get(config, 0) > capacity else primary).append(config)
-        return primary, fallback
-    if estimates and capacity is not None:
-        return select_ub_budgeted_configs(configs, scores, keys, top_k, estimates, capacity, 0)
+
+    if enable_ub:
+        if budget is None:
+            estimates, budget = _estimate_target_ub_groups(groups)
+        else:
+            estimates = _estimate_ub_groups(groups)
+        configs = _filter_ub_configs(configs, estimates, budget, policy.get("ub_margin_bytes", 0))
+
+    if not enable_perf or _shortlist_size(configs, top_k) == len(configs):
+        return configs, []
+    try:
+        profile = resolve_autotune_hardware_config(backend.target.arch, policy.get("hardware_config", ""))
+    except (ValueError, OSError, TypeError) as error:
+        _warn_costmodel(f"TTIR timing unavailable: {error}")
+        return configs, []
+
+    scores, keys = {}, {}
+    for config in configs:
+        if (item := items.get(config)) is None:
+            continue
+        try:
+            item["hardware_config"] = profile
+            _, scores[config] = costmodel_bench(item)
+            keys[config] = (item["ttir"], item["arg_bindings"], item["compile_params"])
+        except Exception as error:
+            _warn_costmodel(f"failed to score config {config}: {error}")
     return select_costmodel_configs(configs, scores, keys, top_k)

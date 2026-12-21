@@ -28,7 +28,7 @@ def main():
     @triton.autotune(
         configs=[triton.Config({"BLOCK": block}, num_warps=8, num_stages=2) for block in (2048, 512, 1024)],
         key=["n_elements"],
-        prune_configs_by={"costmodel": {"top_k": 0.25}},
+        prune_configs_by={"costmodel": {"enable_ub": False, "top_k": 0.25}},
     )
     @triton.jit(do_not_specialize=["n_elements"])
     def add(x, y, out, n_elements, BLOCK: tl.constexpr):
@@ -62,6 +62,7 @@ def main():
             }
 
         with (
+                patch.object(add, "_automatic_ub_search_key", return_value=None),
                 patch.object(costmodel_runtime, "costmodel_bench", record),
                 patch.object(add, "_batch_bench", benchmark),
                 patch.object(add.fn, "run", side_effect=lambda *args, **kwargs: kwargs["BLOCK"]),

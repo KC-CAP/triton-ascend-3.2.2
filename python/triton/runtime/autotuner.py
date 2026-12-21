@@ -88,15 +88,24 @@ class Autotuner(KernelInterface):
             self.configs_top_k = prune_configs_by.get("top_k", self.configs_top_k)
             self.early_config_prune = prune_configs_by.get("early_config_prune", self.early_config_prune)
             policy = prune_configs_by.get("costmodel")
-            if policy is not None and policy is not False:
-                if self.perf_model is not None:
-                    raise ValueError("costmodel and perf_model are mutually exclusive")
+            if policy is False:
+                # Distinguish an explicit opt-out from a backend's default policy.
+                self.costmodel_options = {"enable_ub": False, "enable_perf": False}
+            elif policy is not None:
                 if policy is True:
                     policy = {}
                 if not isinstance(policy, Mapping):
-                    raise TypeError("prune_configs_by['costmodel'] must be True or a mapping")
+                    raise TypeError("prune_configs_by['costmodel'] must be a boolean or a mapping")
+                switches = {"enable_ub", "enable_perf"}
+                for name in switches & policy.keys():
+                    if type(policy[name]) is not bool:
+                        raise TypeError(f"costmodel {name} must be a boolean")
+                if self.perf_model is not None and policy.get("enable_perf", True):
+                    raise ValueError("costmodel performance scoring and perf_model are mutually exclusive")
+                if not policy.get("enable_ub", True) and "ub_budget_bytes" in policy:
+                    raise ValueError("costmodel ub_budget_bytes requires enable_ub=True")
                 ub_options = {"ub_margin_bytes", "vf_merge_level"}
-                if unknown := set(policy) - {"top_k", "hardware_config", "ub_budget_bytes"} - ub_options:
+                if unknown := set(policy) - {"top_k", "hardware_config", "ub_budget_bytes"} - ub_options - switches:
                     raise ValueError(f"unknown costmodel options: {', '.join(sorted(unknown))}")
                 top_k = policy.get("top_k", 0.25)
                 if not ((type(top_k) is int and top_k > 0) or (type(top_k) is float and 0 < top_k <= 1)):
@@ -295,7 +304,7 @@ class Autotuner(KernelInterface):
         self.nargs = None
         return ret
 
-    def prune_configs(self, kwargs: Dict) -> List[Config]:
+    def _early_prune_configs(self, kwargs):
         self._costmodel_fallback_configs = []
         pruned_configs = self.configs
         if self.early_config_prune:
@@ -303,10 +312,18 @@ class Autotuner(KernelInterface):
             if not pruned_configs:
                 raise AutotunerError(
                     "No valid autotuner configs after pruning. `early_config_prune` should return at least one config.")
+        return pruned_configs
+
+    def _prune_by_perf_model(self, pruned_configs, kwargs, *, expanded=False):
         if self.perf_model:
             top_k = self.configs_top_k
             if isinstance(top_k, float) and top_k <= 1.0:
-                top_k = int(len(self.configs) * top_k)
+                policy = self.costmodel_options
+                if expanded or (policy and policy.get("enable_ub", True)):
+                    # Use the actual callback input after compiler option expansion or UB filtering.
+                    top_k = math.ceil(len(pruned_configs) * top_k)
+                else:
+                    top_k = int(len(self.configs) * top_k)
             elif not isinstance(top_k, int):
                 # Slice index must be an integer
                 raise TypeError("Error while pruning configs, top_k must be either 1) a float <= 1.0 or 2) an int")
@@ -321,19 +338,34 @@ class Autotuner(KernelInterface):
                     for config in pruned_configs
                 }
                 pruned_configs = sorted(est_timing.keys(), key=lambda x: est_timing[x])[:top_k]
-        if self.costmodel_options is not None and len(pruned_configs) > 1 and not self.user_defined_pre_hook:
-            from triton.compiler.compiler import make_backend
-            import warnings
-
-            try:
-                backend = make_backend(driver.active.get_current_target())
-                if prune := getattr(backend, "prune_configs_by_costmodel", None):
-                    pruned_configs, self._costmodel_fallback_configs = prune(self.fn, pruned_configs, self.nargs,
-                                                                             kwargs, self.costmodel_options)
-            except Exception as error:
-                warnings.warn(f"Costmodel pruning failed: {error}. Benchmarking all remaining configurations.",
-                              RuntimeWarning, stacklevel=2)
         return pruned_configs
+
+    def _apply_costmodel(self, configs, kwargs, policy):
+        if policy is None or self.user_defined_pre_hook:
+            return configs
+        if not policy.get("enable_ub", True) and not policy.get("enable_perf", True):
+            return configs
+        from triton.compiler.compiler import make_backend
+        import warnings
+
+        try:
+            backend = make_backend(driver.active.get_current_target())
+            if not (prune := getattr(backend, "prune_configs_by_costmodel", None)):
+                return configs
+            primary, self._costmodel_fallback_configs = prune(self.fn, configs, self.nargs, kwargs, policy)
+        except Exception as error:
+            warnings.warn(f"Costmodel pruning failed: {error}. Benchmarking all remaining configurations.",
+                          RuntimeWarning, stacklevel=2)
+            return configs
+        if not primary and not self._costmodel_fallback_configs:
+            raise AutotunerError(f"UB model rejected all {len(configs)} configurations. "
+                                 "Try smaller tiles or set enable_ub=False to inspect the full search.")
+        return primary
+
+    def prune_configs(self, kwargs: Dict) -> List[Config]:
+        configs = self._early_prune_configs(kwargs)
+        configs = self._apply_costmodel(configs, kwargs, self.costmodel_options)
+        return self._prune_by_perf_model(configs, kwargs)
 
     def _benchmark_with_costmodel_fallback(self, primary, benchmark):
         fallback = getattr(self, "_costmodel_fallback_configs", ())
