@@ -509,6 +509,36 @@ def _target_ub_probes(groups):
                     yield target, "preplan", same, same[0]["ub_request"]
 
 
+def _ub_prediction_cache(kernel, target, strategy, prediction=None):
+    """Keep coordinate predictions alongside the exact A5 binary, outside its metadata group."""
+    key = getattr(kernel, "hash", None)
+    if not target.startswith(("Ascend950", "Ascend910_95")) or not isinstance(key, str) or not key:
+        return None
+    # Bump the schema when the placement model or coordinate semantics change.
+    name = f"ascend-ub-v1-{strategy}.json"
+    try:
+        cache = get_cache_manager(key)
+        if prediction is not None:
+            capacity, values = prediction
+            payload = dict(kernel=key, target=target, strategy=strategy, capacity=capacity,
+                           peaks={str(coord): peak for coord, peak in values.items()})
+            cache.put(json.dumps(payload), name, binary=False)
+            return None
+        path = cache.get_file(name)
+        if not path:
+            return None
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        if (payload["kernel"], payload["target"], payload["strategy"]) != (key, target, strategy):
+            return None
+        capacity, peaks = payload["capacity"], payload["peaks"]
+        if (type(capacity) is int and capacity > 0 and isinstance(peaks, dict) and peaks
+                and all(type(peak) is int and peak >= 0 for peak in peaks.values())):
+            return capacity, peaks
+    except (OSError, KeyError, RuntimeError, TypeError, ValueError) as error:
+        _warn_costmodel(f"UB prediction cache unavailable: {error}")
+    return None
+
+
 def _estimate_target_ub_groups(groups):
     if not groups:
         return {}, None
@@ -519,14 +549,14 @@ def _estimate_target_ub_groups(groups):
     try:
         from ..costmodel.ub import UbCostModel, UnsupportedModelError
         from ..costmodel.ub.parameters import estimate_candidate, project_ub_copies
-        from ..costmodel.ub.preplan import estimate_preplan_ub, preplan_snapshots, read_ub_hardware
+        from ..costmodel.ub.preplan import preplan_snapshots, read_ub_hardware
         from ..costmodel.ub.preplan import select_ub_snapshot
     except ModuleNotFoundError as error:
         if error.name not in ("triton.backends.ascend.costmodel", "triton.backends.ascend.costmodel.ub"):
             raise
         from third_party.ascend.costmodel.ub import UbCostModel, UnsupportedModelError
         from third_party.ascend.costmodel.ub.parameters import estimate_candidate, project_ub_copies
-        from third_party.ascend.costmodel.ub.preplan import estimate_preplan_ub, preplan_snapshots, read_ub_hardware
+        from third_party.ascend.costmodel.ub.preplan import preplan_snapshots, read_ub_hardware
         from third_party.ascend.costmodel.ub.preplan import select_ub_snapshot
 
     model = UbCostModel()
@@ -545,36 +575,63 @@ def _estimate_target_ub_groups(groups):
                 for same in pending.values():
                     yield target, "preplan", same, same[0]["ub_request"]
 
-    for target, strategy, items, anchor in probes():
+    for probe_id, (target, strategy, items, anchor) in enumerate(probes(), 1):
         fn, args, kwargs = anchor
         kernel = None
+        trace = {"probe_id": probe_id, "strategy": strategy, "source": "probe"}
+        for item in items:
+            item.setdefault("ub_traces", []).append(trace)
         with exact_request_scope(), capture_ub_probe() as probe:
             try:
                 kernel = fn.run(*args, warmup=True, **kwargs)
                 if hasattr(kernel, "result"):
                     kernel = kernel.result()
-            except Exception:
+            except Exception as error:
                 # A genuine UB rejection can still supply the first plan IR.
                 # The normal compilation path reports other failures if retried.
-                pass
+                kernel = None
+                trace["exception"] = type(error).__name__
+        trace["vendor_calls"] = probe.get("vendor_calls", 0)
         if (result := probe.get("result")) is None:
+            cached = _ub_prediction_cache(kernel, target, strategy)
+            if cached is None:
+                trace["source"] = "unavailable"
+                trace["reason"] = "kernel_without_evidence" if kernel is not None else "no_probe_result"
+                continue
+            capacity, peaks = cached
+            matched = {item["config"]: peaks[str(item["ub_coordinates"])] for item in items
+                       if str(item["ub_coordinates"]) in peaks}
+            if not matched:
+                trace.update(source="unavailable", reason="coordinate_mismatch")
+                continue
+            trace["source"] = "model_cache"
+            limits.add(capacity)
+            estimates.update(matched)
             continue
         stdout = (result.stdout or b"").decode(errors="replace")
         stderr = (result.stderr or b"").decode(errors="replace")
-        if result.returncode and (not 0 < result.returncode < 128 or parse_ub_overflow(stdout + "\n" + stderr) is None):
-            continue
         diagnostics = stdout + "\n" + stderr
+        trace["returncode"] = result.returncode
+        if result.returncode:
+            trace["snapshot_count"] = sum(1 for _ in preplan_snapshots(diagnostics))
+            if not 0 < result.returncode < 128 or parse_ub_overflow(diagnostics) is None:
+                trace["reason"] = "unconfirmed_ub_failure"
+                continue
+            trace["compiler_ub_overflow"] = True
         try:
             if strategy in ("ordinary", "preplan", "copies"):
                 ir = select_ub_snapshot(diagnostics)
                 if ir is None:
+                    if "snapshot_count" not in trace:
+                        trace["snapshot_count"] = sum(1 for _ in preplan_snapshots(diagnostics))
+                    trace["reason"] = "no_plan_snapshot" if not trace["snapshot_count"] else "unusable_snapshot"
                     continue
                 reference = next((item for item in items if "ub_anchor" in item), items[0])
                 estimate, _ = estimate_candidate(ir, reference.get("ub_options", {}), expected_target=target)
                 hardware = estimate.hardware
                 original = estimate.estimated_peak_bytes
+                trace.update(single_copy_B=estimate.single_copy_peak_bytes, delta_B=estimate.multibuffer_delta_bytes)
                 if strategy == "copies":
-                    limits.add(hardware.capacity_bytes)
                     values = {2: original}
                     marks = {
                         e.fixed_count
@@ -584,23 +641,17 @@ def _estimate_target_ub_groups(groups):
                     }
                     if marks == {2} and "retrying compilation" not in (stdout + stderr).lower():
                         values[1] = project_ub_copies(estimate, 1)
-                    estimates.update((item["config"], values[item["ub_coordinates"]])
-                                     for item in items
-                                     if item["ub_coordinates"] in values)
-                    continue
-                if strategy == "preplan":
-                    limits.add(hardware.capacity_bytes)
-                    estimates.update((item["config"], original) for item in items)
-                    continue
-                single = estimate_preplan_ub(ir, expected_target=target,
-                                             disable_ordinary_multibuffer=True).estimated_peak_bytes
-                measured = (parse_autotune_ub_peak_bits(stdout) if result.returncode == 0
-                            and "retrying compilation" not in (stdout + stderr).lower() else None)
-                baseline = (measured + 7) // 8 if measured is not None else original
-                values = {1: max(0, baseline + single - original), 2: baseline}
+                elif strategy == "preplan":
+                    values = {item["ub_coordinates"]: original for item in items}
+                else:
+                    measured = (parse_autotune_ub_peak_bits(stdout) if result.returncode == 0
+                                and "retrying compilation" not in diagnostics.lower() else None)
+                    baseline = (measured + 7) // 8 if measured is not None else original
+                    values = {1: max(0, baseline - estimate.multibuffer_delta_bytes), 2: baseline}
             else:
                 snapshots = list(preplan_snapshots(diagnostics))
                 if not snapshots:
+                    trace["reason"] = "no_plan_snapshot"
                     continue
                 hardware = read_ub_hardware(snapshots[0], expected_target=target)
                 metadata = getattr(kernel, "metadata", None)
@@ -609,16 +660,21 @@ def _estimate_target_ub_groups(groups):
                 # The DynamicCV estimator assumes AIV sub-block binding.
                 if (not plan or measured is None or "hivm.hir.get_sub_block_idx" not in snapshots[-1]
                         or "revert _attn_fwd_mix_aiv" in stderr):
+                    trace["reason"] = "dynamic_anchor_unavailable"
                     continue
                 prepared = model.prepare(plan)
                 if prepared.ub_alignment_bytes != hardware.alignment_bytes:
+                    trace["reason"] = "alignment_mismatch"
                     continue
                 values = {(row.intra_cache_num, row.multibuffer_num): (measured + 7) // 8 + row.total_from_11_bytes
                           for row in model.evaluate_all(prepared)
                           if row.total_from_11_bytes is not None}
         except (UnsupportedModelError, ValueError) as error:
+            trace["reason"] = "unsupported_model_input"
             _warn_costmodel(f"UB estimate unavailable for {items[0]['config']}: {error}")
             continue
+        if values and not result.returncode:
+            _ub_prediction_cache(kernel, target, strategy, (hardware.capacity_bytes, values))
         limits.add(hardware.capacity_bytes)
         estimates.update(
             (item["config"], values[item["ub_coordinates"]]) for item in items if item["ub_coordinates"] in values)
@@ -650,6 +706,15 @@ def prune_configs_by_costmodel(backend, fn, configs, named_args, runtime_kwargs,
     if enable_ub:
         if budget is None:
             estimates, budget = _estimate_target_ub_groups(groups)
+            arch = getattr(getattr(backend, "target", None), "arch", "")
+            if arch.startswith(("Ascend950", "Ascend910_95")):
+                # A missing anchor is not a numerical prediction. Keep risks
+                # separate from both predicted overflows and timing fallback.
+                risks = [c for c in configs if budget is None or estimates.get(c) is None]
+                if risks:
+                    _warn_costmodel(f"unknown_overflow_risk: excluding {len(risks)} of {len(configs)} "
+                                    f"candidates without a reliable UB decision on {arch}")
+                    configs = [c for c in configs if budget is not None and estimates.get(c) is not None]
         else:
             estimates = _estimate_ub_groups(groups)
         configs = _filter_ub_configs(configs, estimates, budget, policy.get("ub_margin_bytes", 0))
@@ -672,4 +737,9 @@ def prune_configs_by_costmodel(backend, fn, configs, named_args, runtime_kwargs,
             keys[config] = (item["ttir"], item["arg_bindings"], item["compile_params"])
         except Exception as error:
             _warn_costmodel(f"failed to score config {config}: {error}")
+    valid = [s for s in scores.values() if math.isfinite(s) and s > 0]
+    if not valid:
+        _warn_costmodel(f"TTIR scoring failed for all {len(configs)} eligible candidates; skipping ranking")
+    elif len(valid) == len(configs) and len(set(valid)) == 1:
+        _warn_costmodel(f"TTIR scores tied for all {len(configs)} eligible candidates at {valid[0]} us")
     return select_costmodel_configs(configs, scores, keys, top_k)

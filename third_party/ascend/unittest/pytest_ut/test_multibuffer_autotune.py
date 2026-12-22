@@ -106,13 +106,24 @@ def test_950_automatic_space_honors_explicit_values(tuning, entry):
     assert len(expanded) == len(set(expanded))
 
 
+def test_950_ignored_public_axes_are_deduplicated(tuning):
+    from third_party.ascend.costmodel.ub import parameters as p
+    configs = [tuning.Config({"BLOCK": 64, "tile_mix_vector_loop": n, "vf_merge_level": n % 2}) for n in (1, 2)]
+    caps = (True, False, tuple(p.FLAGS.values()))
+    expanded = tuning._expand_automatic_ub_configs(configs, {}, {}, caps, "vector")
+    assert expanded == tuning._expand_automatic_ub_configs(configs[:1], {}, {}, caps, "vector")
+    assert not any(set(p.INACTIVE).intersection(c.kwargs) for c in expanded)
+    assert "tile_mix_vector_loop" in configs[0].kwargs
+
+
 def test_950_auto_vector_and_stage_lock(tuning):
     from third_party.ascend.costmodel.ub import parameters as p
 
     caps = (True, False, tuple(p.FLAGS.values()))
     configs = [tuning.Config({"BLOCK": 64}, num_stages=2)]
     expanded = tuning._expand_automatic_ub_configs(configs, {}, {}, caps, "vector")
-    assert len(expanded) == 3
+    assert len(expanded) == 4
+    assert {c.kwargs.get(p.VF) for c in expanded} == {None, "ub-aware-op", "all-op"}
     assert all(c.num_stages == 2 and p.MODE not in c.kwargs for c in expanded)
     assert {tuple(set(c.kwargs) - {"BLOCK"}) for c in expanded} == {(), (p.PRELOAD, ), (p.VF, )}
 

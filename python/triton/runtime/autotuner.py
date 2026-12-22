@@ -358,7 +358,7 @@ class Autotuner(KernelInterface):
                           RuntimeWarning, stacklevel=2)
             return configs
         if not primary and not self._costmodel_fallback_configs:
-            raise AutotunerError(f"UB model rejected all {len(configs)} configurations. "
+            raise AutotunerError(f"UB model rejected all {len(configs)} configurations (overflow or unknown risk). "
                                  "Try smaller tiles or set enable_ub=False to inspect the full search.")
         return primary
 

@@ -36,7 +36,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Dict, Optional, Tuple, Union
 from .debug_line_rewriter import rewrite_debug_line
-from .ub_probe import active_ub_probe
+from .ub_probe import active_ub_probe, run_ub_probe
 
 from triton import knobs
 from triton._C.libtriton import ir, passes, ascend, buffer_ir
@@ -948,17 +948,13 @@ def _run_vendor_npubin(cmd, env, opt, metadata, tmpdir, bin_path, *, cv_resource
         # Probe options do not change the compilation identity. An already
         # cached anchor without a snapshot can use the regular scoring path.
         compiler_help = _probe_bishengir_compile_help()
-        if "--mlir-print-ir-before=" in compiler_help:
-            stages = "hivm-plan-memory,hivm-plan-memory-regbase" if opt.compile_on_910_95 else "hivm-plan-memory"
-            cmd = [*cmd, f"--mlir-print-ir-before={stages}", "--mlir-print-ir-module-scope", "--mlir-disable-threading"]
-            if ("--enable-print-memory-allocated-size" in compiler_help
-                    and "--enable-print-memory-allocated-size" not in cmd):
-                cmd.append("--enable-print-memory-allocated-size")
-        else:
+        if "--mlir-print-ir-before=" not in compiler_help:
             probe = None
     try:
-        if (report is None and probe is None and not exact_ub_config and getattr(opt, "a2_ub_recovery_options", ())
-                and not knobs.compilation.override):
+        if probe is not None:
+            result = run_ub_probe(run, cmd, compiler_help, register_based=opt.compile_on_910_95)
+        elif (report is None and not exact_ub_config and getattr(opt, "a2_ub_recovery_options", ())
+              and not knobs.compilation.override):
             from .ub_recovery import compile_with_ub_recovery
             from .utils import _probe_bishengir_compile_help
 
@@ -1077,7 +1073,11 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                 f"--enable-auto-multi-buffer={multi_buffer_value}",
             ]
 
-        vf_fusion_mode = metadata["vf_fusion_mode"]
+        # The launch option can survive in NPUOptions even if a lowering path
+        # did not propagate it into the per-kernel metadata.
+        vf_fusion_mode = metadata.get("vf_fusion_mode")
+        if vf_fusion_mode is None:
+            vf_fusion_mode = getattr(opt, "vf_fusion_mode", None)
         if vf_fusion_mode is not None:
             _compile_option_list += [
                 f"--vf-fusion-mode={vf_fusion_mode}",

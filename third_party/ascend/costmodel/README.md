@@ -103,9 +103,17 @@ TTIR, runtime bindings and other compilation options.
   planning IR before its incremental estimates are used.
 
 Predicted overflows are excluded before scoring and never enter fallback.
-If the model rejects every candidate the tuner raises an error. Missing
-snapshots or inconsistent limits leave candidates eligible with unknown UB.
-Report unknowns separately when measuring prediction accuracy.
+In the A5 hardware-capacity path, missing estimates and inconsistent limits
+are classified as `unknown_overflow_risk` and excluded from scoring and
+benchmarking. Count them separately from predicted overflows. An empty
+eligible set raises an error. Use an isolated cache for evidence collection,
+since a cached compilation can lack planning IR. The explicit software budget
+retains its own validation policy.
+
+The pre-plan estimator follows SCF result and loop-carried storage aliases
+and a subset of same-index VF transfers. Equal-sized, equally aligned aliases
+share one storage entry with the maximum marked copy count. The single-copy
+peak and the incremental peak are reported independently.
 
 ## Autotune within a UB budget on A5
 

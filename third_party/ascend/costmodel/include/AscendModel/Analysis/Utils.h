@@ -324,6 +324,12 @@ evaluateValue(Value v, const llvm::DenseMap<unsigned, int64_t> &argBindings,
     auto rhs = evaluateValue(mulOp.getRhs(), argBindings, programIdBindings);
     if (lhs && rhs)
       return *lhs * *rhs;
+  } else if (isa<arith::CeilDivSIOp, arith::CeilDivUIOp>(defOp)) {
+    // Tiled loop bounds often lower to ceildiv instead of (n + k - 1) / k.
+    auto lhs = evaluateValue(defOp->getOperand(0), argBindings, programIdBindings);
+    auto rhs = evaluateValue(defOp->getOperand(1), argBindings, programIdBindings);
+    if (lhs && rhs && *lhs >= 0 && *rhs > 0)
+      return *lhs / *rhs + (*lhs % *rhs != 0);
   } else if (auto divOp = dyn_cast<arith::DivSIOp>(defOp)) {
     auto lhs = evaluateValue(divOp.getLhs(), argBindings, programIdBindings);
     auto rhs = evaluateValue(divOp.getRhs(), argBindings, programIdBindings);

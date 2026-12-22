@@ -142,6 +142,24 @@ class CostmodelRuntimeTest(unittest.TestCase):
         self.assertEqual(events, ["UB", "a", "b", "c", "d"])
         self.assertEqual(result, (["d", "b"], ["a", "c"]))
 
+    def test_a5_missing_estimates_are_quarantined_before_scoring(self):
+        backend = types.SimpleNamespace(target=types.SimpleNamespace(arch="Ascend950PR_9579"))
+        configs = ["fits", "no_anchor", "overflow", "also_fits"]
+        estimates = {"fits": 192, "also_fits": 120, "overflow": 193}
+        with patch.object(self.cm, "_materialize_costmodel_input", side_effect=lambda _, c, *args: dict(
+                ttir=c, arg_bindings="", compile_params="", target_ub_group="same")), \
+                patch.object(self.cm, "_estimate_target_ub_groups", return_value=(estimates, 192)) as probe, \
+                patch.object(self.cm, "costmodel_bench", side_effect=[(None, 2), (None, 1)]) as score:
+            with self.assertWarnsRegex(RuntimeWarning, "unknown_overflow_risk"):
+                selected = self.cm.prune_configs_by_costmodel(backend, None, configs, {}, {}, {"top_k": 1})
+            self.assertEqual(selected, (["also_fits"], ["fits"]))
+            self.assertEqual([call.args[0]["ttir"] for call in score.call_args_list], ["fits", "also_fits"])
+            probe.return_value = ({}, None)
+            with self.assertWarnsRegex(RuntimeWarning, "unknown_overflow_risk"):
+                self.assertEqual(self.cm.prune_configs_by_costmodel(backend, None, configs, {}, {}, {"top_k": 1}),
+                                 ([], []))
+            self.assertEqual(score.call_count, 2)
+
     def test_perf_only_never_probes_ub_and_disabled_skips_frontend(self):
         configs = ["a", "b"]
         backend = types.SimpleNamespace(target=types.SimpleNamespace(arch="Ascend950PR"))
@@ -267,6 +285,88 @@ module attributes {{hacc.target = #hacc.target<"{target}">,
                                      ({"on": 64, "off": 64}, 96))
                 groups = {(target, "preplan"): [dict(config="single", ub_coordinates=None, ub_request=request)]}
                 self.assertEqual(runtime._estimate_target_ub_groups(groups), ({"single": 128}, 96))
+
+    def test_a5_warm_cache_reuses_only_matching_model_evidence(self):
+        package = types.ModuleType("triton.backends.ascend")
+        root = Path(self.cm.__file__).resolve().parents[1]
+        package.__path__ = [str(root), str(root.parent)]
+        cache = DummyCacheManager()
+        self.addCleanup(cache.cleanup)
+        with patch.dict(sys.modules, {package.__name__: package}):
+            spec = importlib.util.spec_from_file_location(package.__name__ + ".runtime.costmodel_runtime",
+                                                          self.cm.__file__)
+            runtime = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(runtime)
+            from triton.backends.ascend.ub_probe import active_ub_probe
+
+            target = "Ascend950PR_9579"
+            kernel = types.SimpleNamespace(hash="a" * 64, metadata=types.SimpleNamespace(required_ub_bits=512))
+            ir = b'''// -----// IR Dump Before PlanMemory (hivm-plan-memory)
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">,
+  #dlti.dl_entry<"UB_SIZE", 768 : i32>, #dlti.dl_entry<"UB_ALIGN_SIZE", 256 : i32>} {
+  func.func @kernel() {
+    %a = memref.alloc() : memref<33xi8, #hivm.address_space<ub>>
+    annotation.mark %a {hivm.multi_buffer = 2 : i32} : memref<33xi8, #hivm.address_space<ub>>
+    return
+  }
+}'''
+
+            def run(*, warmup):
+                if cold:
+                    active_ub_probe()["result"] = types.SimpleNamespace(returncode=0, stdout=b"", stderr=ir)
+                return kernel
+
+            request = (types.SimpleNamespace(run=run), (), {})
+            item = dict(config="test", ub_coordinates=None, ub_request=request)
+            groups = {(target, "preplan"): [item]}
+            with patch.object(runtime, "get_cache_manager", return_value=cache):
+                cold = True
+                self.assertEqual(runtime._estimate_target_ub_groups(groups), ({"test": 128}, 96))
+                cold = False
+                # Compiled artifacts can have a measured peak that differs from the model.
+                self.assertEqual(runtime._estimate_target_ub_groups(groups), ({"test": 128}, 96))
+                self.assertEqual(item["ub_traces"][-1]["source"], "model_cache")
+                self.assertEqual(item["ub_traces"][-1]["vendor_calls"], 0)
+                copies = {(target, "copies"): [
+                    dict(config="double", ub_coordinates=2, ub_anchor=request, ub_request=request),
+                    dict(config="single", ub_coordinates=1, ub_request=request),
+                ]}
+                self.assertEqual(runtime._estimate_target_ub_groups(copies), ({}, None))
+                cold = True
+                expected = ({"double": 128, "single": 64}, 96)
+                self.assertEqual(runtime._estimate_target_ub_groups(copies), expected)
+                cold = False
+                self.assertEqual(runtime._estimate_target_ub_groups(copies), expected)
+                kernel.hash = "b" * 64
+                self.assertEqual(runtime._estimate_target_ub_groups(groups), ({}, None))
+                self.assertEqual(item["ub_traces"][-1]["reason"], "kernel_without_evidence")
+                kernel.hash = "a" * 64
+                self.assertEqual(runtime._estimate_target_ub_groups({("Ascend950DT", "preplan"): [item]}), ({}, None))
+                for path in cache.storage.values():
+                    Path(path).write_text("{", encoding="utf-8")
+                with self.assertWarnsRegex(RuntimeWarning, "UB prediction cache unavailable"):
+                    self.assertEqual(runtime._estimate_target_ub_groups(groups), ({}, None))
+
+                def fail(*, warmup):
+                    active_ub_probe()["result"] = types.SimpleNamespace(
+                        returncode=1, stdout=b"",
+                        stderr=b"error: ub overflow, requires 1024 bits while 768 bits available")
+                    raise RuntimeError("vendor failure")
+
+                request[0].run = fail
+                self.assertEqual(runtime._estimate_target_ub_groups(groups), ({}, None))
+                self.assertEqual(item["ub_traces"][-1]["reason"], "no_plan_snapshot")
+                self.assertEqual(item["ub_traces"][-1]["returncode"], 1)
+
+                def fail_with_ir(*, warmup):
+                    active_ub_probe()["result"] = types.SimpleNamespace(
+                        returncode=1, stdout=ir, stderr=b"error: ub overflow, requires 2048 bits while 768 bits available")
+                    raise RuntimeError("vendor failure")
+
+                request[0].run = fail_with_ir
+                # Compiler requires 256 bytes, but the estimate must come from the IR.
+                self.assertEqual(runtime._estimate_target_ub_groups(groups), ({"test": 128}, 96))
+                self.assertTrue(item["ub_traces"][-1]["compiler_ub_overflow"])
 
     def test_model_pruning_keeps_equivalent_candidates_and_orders_fallback(self):
         configs = ["wide", "fast", "same", "unscored", "slow"]
