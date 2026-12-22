@@ -328,9 +328,9 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">,
                 self.assertEqual(item["ub_traces"][-1]["source"], "model_cache")
                 self.assertEqual(item["ub_traces"][-1]["vendor_calls"], 0)
                 copies = {(target, "copies"): [
-                    dict(config="double", ub_coordinates=2, ub_anchor=request, ub_request=request),
-                    dict(config="single", ub_coordinates=1, ub_request=request),
-                ]}
+                              dict(config="double", ub_coordinates=2, ub_anchor=request, ub_request=request),
+                              dict(config="single", ub_coordinates=1, ub_request=request),
+                          ]}
                 self.assertEqual(runtime._estimate_target_ub_groups(copies), ({}, None))
                 cold = True
                 expected = ({"double": 128, "single": 64}, 96)
@@ -360,7 +360,8 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">,
 
                 def fail_with_ir(*, warmup):
                     active_ub_probe()["result"] = types.SimpleNamespace(
-                        returncode=1, stdout=ir, stderr=b"error: ub overflow, requires 2048 bits while 768 bits available")
+                        returncode=1, stdout=ir,
+                        stderr=b"error: ub overflow, requires 2048 bits while 768 bits available")
                     raise RuntimeError("vendor failure")
 
                 request[0].run = fail_with_ir

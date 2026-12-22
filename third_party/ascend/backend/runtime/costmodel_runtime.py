@@ -521,7 +521,8 @@ def _ub_prediction_cache(kernel, target, strategy, prediction=None):
         if prediction is not None:
             capacity, values = prediction
             payload = dict(kernel=key, target=target, strategy=strategy, capacity=capacity,
-                           peaks={str(coord): peak for coord, peak in values.items()})
+                           peaks={str(coord): peak
+                                  for coord, peak in values.items()})
             cache.put(json.dumps(payload), name, binary=False)
             return None
         path = cache.get_file(name)
@@ -599,8 +600,11 @@ def _estimate_target_ub_groups(groups):
                 trace["reason"] = "kernel_without_evidence" if kernel is not None else "no_probe_result"
                 continue
             capacity, peaks = cached
-            matched = {item["config"]: peaks[str(item["ub_coordinates"])] for item in items
-                       if str(item["ub_coordinates"]) in peaks}
+            matched = {
+                item["config"]: peaks[str(item["ub_coordinates"])]
+                for item in items
+                if str(item["ub_coordinates"]) in peaks
+            }
             if not matched:
                 trace.update(source="unavailable", reason="coordinate_mismatch")
                 continue

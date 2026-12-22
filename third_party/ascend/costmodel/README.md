@@ -93,10 +93,15 @@ IR of one compiled anchor per compatible candidate group. No device profile or
 numeric budget is needed for this UB estimate. Groups have the same target,
 TTIR, runtime bindings and other compilation options.
 
-- For the ordinary pipeline with explicit buffers, group stage 1 and stage 2
+- On Ascend 910B with explicit buffers, group stage 1 and stage 2
   when they switch auto-multibuffer off and on. Compile the enabled anchor to
   obtain the pre-PlanMemory allocation graph and project the disabled candidate
   by removing the extra ordinary buffer copies.
+- On A5, ordinary stage choices use their own pre-PlanMemory allocations.
+  A controlled UB-only change can share a two-copy anchor when DynamicCV
+  and preload are off, multibuffering is enabled, and GM, L1 and L0C each
+  request one copy. If the marks do not support projection, TA probes
+  the other candidate separately.
 - For a compatible DynamicCV pipeline, reuse the existing `(1,1)` anchor and
   the incremental model. The compiler UB peak and hardware specification come
   from the anchor compile. AIV sub-block binding must be visible in the
@@ -106,9 +111,16 @@ Predicted overflows are excluded before scoring and never enter fallback.
 In the A5 hardware-capacity path, missing estimates and inconsistent limits
 are classified as `unknown_overflow_risk` and excluded from scoring and
 benchmarking. Count them separately from predicted overflows. An empty
-eligible set raises an error. Use an isolated cache for evidence collection,
-since a cached compilation can lack planning IR. The explicit software budget
-retains its own validation policy.
+eligible set raises an error. The explicit software budget retains its own
+validation policy.
+
+After a successful A5 probe, TA stores the capacity and modeled peaks alongside
+the compiled kernel. If a later warmup returns that kernel without running the
+probe, TA looks up the prediction by kernel hash, target, strategy and buffer
+coordinates. A binary built without UB modeling can lack this record. To
+compare cold and warm behavior, start with an isolated compilation cache,
+enable UB modeling on the first run and keep the compilation cache for the
+second run. Disable autotune result caching for both runs.
 
 The pre-plan estimator follows SCF result and loop-carried storage aliases
 and a subset of same-index VF transfers. Equal-sized, equally aligned aliases
