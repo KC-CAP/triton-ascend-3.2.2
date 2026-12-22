@@ -24,9 +24,8 @@ CUBE = "limit_auto_multi_buffer_of_local_buffer"
 SIDE = "limit_auto_multi_buffer_buffer"
 LEGACY = (LOCAL, CUBE, SIDE)
 LAYERS = ("gm", "l1", "l0c", "ub")
-INACTIVE = ("tile_mix_vector_loop", "tile_mix_cube_loop")
-FIELDS = (DYNAMIC, *SLOTS, OUTER, PRELOAD, BALANCE, WORKSPACE, MIXED, SYNC, VF, MERGE, MODE, STAGES, AUTO, *LEGACY,
-          *INACTIVE)
+INACTIVE = ("tile_mix_vector_loop", "tile_mix_cube_loop", MERGE)
+FIELDS = (DYNAMIC, *SLOTS, OUTER, PRELOAD, BALANCE, WORKSPACE, MIXED, SYNC, VF, MODE, STAGES, AUTO, *LEGACY, *INACTIVE)
 FLAGS = {
     AUTO: "--enable-auto-multi-buffer",
     MODE: "--multibuffer-mode",
@@ -71,7 +70,7 @@ def resolve_a5_options(options, *, dynamic_applied=None, internal_merge=None):
     slots = tuple(opt.get(k, default) for k, default in zip(SLOTS, (3, 2, 1))) if active else ()
     if any(type(s) is not int or s < 1 for s in slots):
         raise ValueError("invalid DynamicCV slot count")
-    ignored = set(INACTIVE + (MERGE, )).intersection(opt)
+    ignored = set(INACTIVE).intersection(opt)
     if not active:
         ignored.update(set((*SLOTS, OUTER)).intersection(opt))
     if active:
@@ -165,7 +164,7 @@ def a5_variants(base, locked, flags, kind, *, exhaustive=False):
     if PRELOAD not in locked:
         variations.append({PRELOAD: False})
     if VF not in locked and kind != "cube":
-        variations.append({VF: "ub-aware-op"})
+        variations.extend({VF: mode} for mode in ("ub-aware-op", "all-op"))
     # Legacy controls are separate compatibility arms. Never combine with
     # mode, which would override the flags and create spurious search axes.
     if ((exhaustive or MODE not in supported) and base.get(MODE) is None and base.get(AUTO) is not False
@@ -260,18 +259,16 @@ def project_ub_copies(baseline, count):
     Only useful for controlled experiments with a marked anchor. Callers must
     hold all other options and tiling fixed. Never extrapolate from single copies.
     """
-    from dataclasses import replace
-    from .memory_planner import plan_lite
+    from .preplan import _copy_plan
 
     if type(count) is not int or count not in range(1, 129):
         raise ValueError("unsupported copy count")
     marks = {e.fixed_count for fn in baseline.functions for e in fn if e.fixed_count > 1}
     if len(marks) != 1:
         raise ValueError("need one unambiguous marked UB copy count")
-    peaks = []
-    for fn in baseline.functions:
-        entries = [replace(e, fixed_count=count) if e.fixed_count > 1 else e for e in fn]
-        plan = plan_lite(entries, multibuffer_num=1, ub_capacity_bytes=baseline.hardware.capacity_bytes,
-                         entry_graph_complete=False)
-        peaks.append(plan.predicted_peak_bytes)
-    return max(peaks)
+    if count in marks:
+        return baseline.estimated_peak_bytes
+    if count == 1:
+        return baseline.single_copy_peak_bytes
+    return max(
+        _copy_plan(fn, baseline.hardware.capacity_bytes, count).predicted_peak_bytes for fn in baseline.functions)

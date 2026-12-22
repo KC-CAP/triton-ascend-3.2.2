@@ -7,6 +7,7 @@
 #include "mlir/Dialect/Linalg/Passes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Transforms/Passes.h" // createInlinerPass
 
@@ -639,8 +640,17 @@ runAscendCostModelInProcess(const std::string &mlirText,
     pm.addPass(mlir::ascend::createPipelineAnalysisPass(pipelineOpts));
   }
 
+  std::string firstError;
+  mlir::ScopedDiagnosticHandler captureError(
+      &context, [&](mlir::Diagnostic &diagnostic) {
+        if (firstError.empty() &&
+            diagnostic.getSeverity() == mlir::DiagnosticSeverity::Error)
+          firstError = diagnostic.str();
+        return mlir::failure();
+      });
   if (mlir::failed(pm.run(*module))) {
-    throw std::runtime_error("in-process costmodel pass pipeline failed");
+    throw std::runtime_error("in-process costmodel pass pipeline failed: " +
+                             firstError);
   }
 
   const double timeUs = extractEstimatedTimeUs(*module);

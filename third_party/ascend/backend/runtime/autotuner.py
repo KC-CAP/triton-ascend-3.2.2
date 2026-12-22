@@ -233,12 +233,16 @@ def _expand_automatic_ub_configs(configs, launch, hints, capabilities, kind=None
                 from triton.backends.ascend.costmodel.ub.parameters import FIELDS, INACTIVE, a5_variants
             except ModuleNotFoundError:
                 from third_party.ascend.costmodel.ub.parameters import FIELDS, INACTIVE, a5_variants
-            # max_autotune adds legacy defaults (including tile_mix).
-            # Retain caller-provided fields and rebuild only the generated axes.
+            # The A5 command builder ignores these public axes. Remove them
+            # before deduplication, without changing the caller's Config.
             generated = getattr(config, "_ascend_generated_options", ())
+            if set(INACTIVE).intersection(config.kwargs):
+                config = _clone_config_with_kwargs(config,
+                                                   {k: v
+                                                    for k, v in config.kwargs.items()
+                                                    if k not in INACTIVE})
             if generated:
-                original = {k: v for k, v in config.kwargs.items() if k not in generated or k not in INACTIVE}
-                expanded.append(_clone_config_with_kwargs(config, original))
+                expanded.append(config)
                 options = {k: v for k, v in config.kwargs.items() if k not in generated or k not in FIELDS}
                 config = _clone_config_with_kwargs(config, options)
         expanded.append(config)

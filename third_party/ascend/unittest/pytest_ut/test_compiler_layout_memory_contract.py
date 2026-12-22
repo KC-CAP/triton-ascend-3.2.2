@@ -535,7 +535,7 @@ def test_simt_stack_limit_is_not_a_compile_option(compiler_module):
         compiler_module.NPUOptions(arch="Ascend910_9581", simt_stack_limit=8192)
 
 
-def _run_linalg_to_npubin(compiler, monkeypatch, function_name, has_blacklist_op):
+def _run_linalg_to_npubin(compiler, monkeypatch, function_name, has_blacklist_op, **options):
     commands = []
     parsed_metadata = defaultdict(
         lambda: None, {
@@ -577,7 +577,8 @@ def _run_linalg_to_npubin(compiler, monkeypatch, function_name, has_blacklist_op
     result = getattr(compiler, function_name)(
         "module {}",
         {},
-        SimpleNamespace(debug=False, target_arch="Ascend950PR", is_pure_simt=False, autotune_ub_budget_bytes=None),
+        SimpleNamespace(debug=False, target_arch="Ascend950PR", is_pure_simt=False, autotune_ub_budget_bytes=None,
+                        **options),
     )
     assert result == b"npubin"
     assert len(commands) == 1
@@ -942,6 +943,13 @@ def test_finalize_program_launch_policy_pure_simt_ignores_blacklist(
 
     assert metadata["auto_blockify_enabled"] is expected_auto
     assert metadata["ptsm_cap_authorized"] is False
+
+
+@pytest.mark.parametrize("mode", ["max-parallel", "ub-aware-op", "all-op"])
+def test_a5_vector_vf_flag_survives_missing_metadata(compiler_module, monkeypatch, mode):
+    command = _run_linalg_to_npubin(compiler_module, monkeypatch, "linalg_to_bin_enable_npu_compile_910_95", False,
+                                    vf_fusion_mode=mode)
+    assert [arg for arg in command if arg.startswith("--vf-fusion-mode=")] == [f"--vf-fusion-mode={mode}"]
 
 
 @pytest.mark.parametrize(
