@@ -1,9 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Exercise structured modes through Config, JSON caches and autotune without a device."""
 import ast
+import inspect
 import itertools
 import json
+import math
 import sys
+from collections.abc import Mapping
 from enum import IntEnum, auto
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -324,15 +327,16 @@ def test_automatic_ub_selection_has_a_separate_autotune_key(tuning):
     assert automatic[-1] == ("automatic_ub", ("Ascend910B2", (True, True), ()))
 
 
-@pytest.mark.parametrize("arch,count", [("Ascend910B2", 8), ("Ascend950PR", 4), ("Ascend910_9579", 4)])
-def test_ascend_prune_expands_existing_tilings_before_automatic_ub_filter(tuning, monkeypatch, arch, count):
+def test_costmodel_experiments_have_separate_autotune_keys(tuning):
+    tuner = _auto_tuner(tuning, user_configs=(tuning.Config({"BLOCK": 32}), ))
+    keys = set()
+    for ub, perf in itertools.product((True, False), repeat=2):
+        tuner.costmodel_options = {"enable_ub": ub, "enable_perf": perf}
+        keys.add(tuning.generate_key_and_configs(tuner, SimpleNamespace(dtype="float32")))
+    assert len(keys) == 4
 
-    class Autotuner:
 
-        def prune_configs(self, kwargs):
-            self._costmodel_fallback_configs = []
-            return self.configs
-
+def _costmodel_tuner(tuning, monkeypatch, arch, prune_configs_by=None):
     calls = []
 
     def filter_configs(fn, configs, args, kwargs, policy):
@@ -346,27 +350,43 @@ def test_ascend_prune_expands_existing_tilings_before_automatic_ub_filter(tuning
     monkeypatch.setitem(sys.modules, compiler.__name__, compiler)
     driver = SimpleNamespace(active=SimpleNamespace(get_current_target=lambda: target))
     runtime = SimpleNamespace(driver=driver, JITFunction=SimpleNamespace, Heuristics=type("Heuristics", (), {}))
-    knobs = SimpleNamespace(compilation=SimpleNamespace(override=False),
-                            runtime=SimpleNamespace(add_stages_inspection_hook=None))
-    help_text = "--mlir-print-ir-before=<pass>\n--enable-auto-multi-buffer\n--enable-ubuf-saving"
-    namespace = dict(Autotuner=Autotuner, triton=SimpleNamespace(runtime=runtime), knobs=knobs,
-                     is_register_based_arch=tuning.is_register_based_arch,
-                     _probe_bishengir_compile_help=lambda: help_text,
+    knobs = SimpleNamespace(compilation=SimpleNamespace(override=False), autotuning=SimpleNamespace(cache=False),
+                            runtime=SimpleNamespace(add_stages_inspection_hook=None, interpret=False))
+    backend.help_text = "--mlir-print-ir-before=<pass>\n--enable-auto-multi-buffer\n--enable-ubuf-saving"
+    namespace = dict(KernelInterface=object, triton=SimpleNamespace(runtime=runtime), knobs=knobs,
+                     AutotunerError=RuntimeError, inspect=inspect, Mapping=Mapping, Dict=Dict, Optional=Optional,
+                     driver=driver, math=math, is_register_based_arch=tuning.is_register_based_arch,
+                     _probe_bishengir_compile_help=lambda: backend.help_text,
                      _expand_automatic_ub_configs=tuning._expand_automatic_ub_configs)
+    base_path = ROOT / "python/triton/runtime/autotuner.py"
+    base = next(node for node in ast.parse(base_path.read_text()).body
+                if isinstance(node, ast.ClassDef) and node.name == "Autotuner")
+    base.body = [
+        node for node in base.body if getattr(node, "name", None) in
+        {"__init__", "_early_prune_configs", "_prune_by_perf_model", "_apply_costmodel"}
+    ]
+    exec(compile(ast.Module(body=[base], type_ignores=[]), str(base_path), "exec"), namespace)
     path = BACKEND / "runtime/autotuner.py"
     tuner = next(node for node in ast.parse(path.read_text()).body
                  if isinstance(node, ast.ClassDef) and node.name == "AutoTilingTuner")
     tuner.body = [
-        node for node in tuner.body if getattr(node, "name", None) in {"prune_configs", "_automatic_ub_search_key"}
+        node for node in tuner.body
+        if getattr(node, "name", None) in {"prune_configs", "_automatic_ub_search_key", "_expand_costmodel_configs"}
     ]
     exec(compile(ast.Module(body=[tuner], type_ignores=[]), str(path), "exec"), namespace)
-    instance = namespace["AutoTilingTuner"]()
+    configs = [tuning.Config({"BLOCK": 32}), tuning.Config({"BLOCK": 64})]
+    instance = namespace["AutoTilingTuner"](lambda: None, [], configs, [], None, None,
+                                            prune_configs_by=prune_configs_by)
     instance.fn, instance.nargs = SimpleNamespace(pre_run_hooks=()), {}
-    instance.arg_names = []
-    instance.costmodel_options = None
-    instance.enable_ubtuner = instance.user_defined_pre_hook = instance.user_defined_post_hook = False
-    instance.configs = [tuning.Config({"BLOCK": 32}), tuning.Config({"BLOCK": 64})]
+    instance.enable_ubtuner = False
+    instance._raw_config_hints = {}
     instance._automatic_ub_search = instance._automatic_ub_search_key({})
+    return instance, backend, calls
+
+
+@pytest.mark.parametrize("arch,count", [("Ascend910B2", 8), ("Ascend950PR", 4), ("Ascend910_9579", 4)])
+def test_ascend_prune_expands_existing_tilings_before_automatic_ub_filter(tuning, monkeypatch, arch, count):
+    instance, backend, calls = _costmodel_tuner(tuning, monkeypatch, arch)
     assert instance._automatic_ub_search == (arch, (True, count == 8), ())
     assert instance._automatic_ub_search_key({"compile_mode": "simt_only"}) is None
     assert instance._automatic_ub_search_key({"num_stages": 2}) is None
@@ -375,13 +395,13 @@ def test_ascend_prune_expands_existing_tilings_before_automatic_ub_filter(tuning
     assert not calls
     primary = instance.prune_configs({})
     expanded, policy = calls[0]
-    assert policy == {"automatic_ub": True}
+    assert policy == {"enable_ub": True, "enable_perf": False}
     assert len(expanded) == count and primary == expanded[:2]
     assert {cfg.num_stages for cfg in expanded} == {1, 3}
     if count == 4:
         assert all("enable_ubuf_saving" not in cfg.kwargs for cfg in expanded)
     assert instance._costmodel_fallback_configs == expanded[2:]
-    help_text += "\n--multibuffer-mode=<value>\n--enable-preload\n--vf-fusion-mode=<value>"
+    backend.help_text += "\n--multibuffer-mode=<value>\n--enable-preload\n--vf-fusion-mode=<value>"
     instance.parser_mode = "mix"
     instance._automatic_ub_search = instance._automatic_ub_search_key({})
     instance.prune_configs({})
@@ -394,6 +414,76 @@ def test_ascend_prune_expands_existing_tilings_before_automatic_ub_filter(tuning
         assert any(c.kwargs.get("buf_slot_num_of_crosscore") == 1 for c in enhanced)
         assert all("set_workspace_multibuffer" not in c.kwargs for c in enhanced)
         assert any("multibuffer_mode" in c.kwargs and c.num_stages is None for c in enhanced)
+
+
+def test_joint_policy_expands_after_user_pruning_and_calls_backend_once(tuning, monkeypatch):
+    early = []
+
+    def prune(configs, args):
+        early.append(len(configs))
+        return configs[:1]
+
+    policy = {"enable_ub": True, "enable_perf": True, "top_k": 0.5}
+    tuner, backend, calls = _costmodel_tuner(tuning, monkeypatch, "Ascend950PR",
+                                             {"early_config_prune": prune, "costmodel": policy})
+    selected = tuner.prune_configs({})
+    assert early == [2] and calls == [(selected, policy)]
+    assert len(selected) == 2 and {c.kwargs["BLOCK"] for c in selected} == {32}
+    backend.prune_configs_by_costmodel = lambda *args: ([], [])
+    with pytest.raises(RuntimeError, match="UB model rejected all"):
+        tuner.prune_configs({})
+
+
+def test_all_costmodel_modes_expand_the_same_a5_candidates(tuning, monkeypatch):
+    pools = []
+    for policy in [False] + [{"enable_ub": ub, "enable_perf": perf}
+                             for ub, perf in itertools.product((False, True), repeat=2)]:
+        tuner, backend, calls = _costmodel_tuner(tuning, monkeypatch, "Ascend950PR", {"costmodel": policy})
+        backend.help_text += "\n--multibuffer-mode=<value>\n--enable-preload\n--vf-fusion-mode=<value>"
+        tuner.parser_mode = "mix"
+        tuner._automatic_ub_search = tuner._automatic_ub_search_key({})
+        selected = tuner.prune_configs({})
+        if policy and any(policy.values()):
+            assert len(calls) == 1
+            pools.append(calls[0][0])
+        else:
+            assert not calls
+            pools.append(selected)
+    assert len(pools[0]) > 4
+    assert all(pool == pools[0] for pool in pools)
+
+
+def test_user_perf_model_is_preserved(tuning, monkeypatch):
+    options = {"perf_model": lambda BLOCK, **kw: -BLOCK, "top_k": 1}
+    tuner, _, calls = _costmodel_tuner(tuning, monkeypatch, "Ascend950PR", options)
+    assert tuner.prune_configs({}) == tuner.configs[1:]
+    assert not calls
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _costmodel_tuner(tuning, monkeypatch, "Ascend950PR", dict(options, costmodel=True))
+    options["costmodel"] = {"enable_perf": False}
+    tuner, _, calls = _costmodel_tuner(tuning, monkeypatch, "Ascend950PR", options)
+    assert tuner.prune_configs({}) == tuner.configs[:1]
+    assert len(calls) == 1
+
+
+def test_user_perf_model_sees_only_ub_survivors(tuning, monkeypatch):
+    seen = []
+
+    def score(BLOCK, num_stages, **kwargs):
+        seen.append((BLOCK, num_stages))
+        return BLOCK
+
+    options = {"perf_model": score, "top_k": 0.5, "costmodel": {"enable_perf": False}}
+    tuner, backend, _ = _costmodel_tuner(tuning, monkeypatch, "Ascend950PR", options)
+    backend.prune_configs_by_costmodel = lambda fn, configs, *args: (configs[1:], [])
+    assert len(tuner.prune_configs({})) == 2
+    assert len(seen) == 3 and (32, 3) not in seen
+
+
+@pytest.mark.parametrize("key", ["enable_ub", "enable_perf"])
+def test_costmodel_switches_require_booleans(tuning, monkeypatch, key):
+    with pytest.raises(TypeError, match=key):
+        _costmodel_tuner(tuning, monkeypatch, "Ascend950PR", {"costmodel": {key: 1}})
 
 
 @pytest.mark.parametrize("mode_in_hints", [False, True])
