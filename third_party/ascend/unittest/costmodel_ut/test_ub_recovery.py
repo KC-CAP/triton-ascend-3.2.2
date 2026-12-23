@@ -42,6 +42,23 @@ def test_overflow_requires_matching_final_error_and_reports_bytes():
                                                                                                              196608)
 
 
+def test_regbase_pipeline_summaries_require_a_concrete_ub_error():
+    header = 'loc("<kernel.ttadapter.mlir">:2:1): error: Failed to run buildFinalHIVMPipelines pipeline'
+    footer = "[ERROR] Failed to run BiShengIR regbase pipeline"
+    assert parse_ub_overflow(f"{header}\n{footer}") is None
+    for bits, required in ((3167232, 395904), (2111488, 263936)):
+        message = (f'loc("<kernel.ttadapter.mlir">:3:3): error: ub overflow, requires {bits} bits '
+                   'while 2031616 bits available! (possible reason: tiling basic block is too large or block '
+                   'number is more than what user expect due to multi-buffer feature is enabled and some ops '
+                   'need extra local buffer.)')
+        text = f"{header}\n{message}\n{footer}"
+        assert parse_ub_overflow(text) == (required, 253952)
+        assert parse_ub_overflow(text + "\nerror: unrelated lowering failure") is None
+        assert parse_ub_overflow(text + " due to invalid input") is None
+        assert parse_ub_overflow(text.replace("regbase", "unknown")) is None
+        assert parse_ub_overflow(text.replace("2031616", "0")) is None
+
+
 def test_retry_only_after_overflow_and_preserve_output_identity(tmp_path):
     binary = tmp_path / "kernel.o"
     callback = tmp_path / "libkernel.so"

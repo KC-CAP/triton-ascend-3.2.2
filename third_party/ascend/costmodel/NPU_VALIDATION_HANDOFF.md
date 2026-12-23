@@ -93,6 +93,7 @@ TA 基线为 `ub_ljz_1202` 的 `c21d9a1`，其 AscendNPU-IR 子模块为 `4dae2d
 - 固定一个 JIT 配置并编译，检查原用例 golden 的误差。分离数据准备、参考实现和计时。用例的 `@autotune` 需要锁定候选，否则模型配置和运行配置难以对应。
 - 保存 `compiled_kernel.asm["ttir"]` 或 compile dump，定义 `ttir_sha256` 为该文件原始字节的 SHA-256。为 UB 基线用 `ttir_to_linalg(..., plan_compute_block_dump=path)` 取得准确边界，保存 `plan_ir_sha256`。在同一特化中先保存 TTIR，再运行会修改模块的 TTAdapter 路径。常规 JIT 路径拿不到该快照时，在适配器里复用仓内 smoke 脚本编译前半段，将 options 和编译输出与实测路径逐项核对。
 - 每个点返回 `compile_status`，有效值为 `ok`、`ub_overflow`、`fallback`、`failed`、`unsupported`。同时返回从 IR/日志确认的 `effective`、布尔值 `correct`、与模型配对的 SHA、可获得的 `peak_bytes`、`no_reuse_bytes`、`reused`，以及指向原始日志或 IR 的 `artifacts`。已验证的被测参数必须覆盖 expected 字段，回退点单独记录原因和实际配置。
+- 可选返回同一次编译的 `plan_memory_display`，值为厂商 MemoryDisplay JSON 对象。采集器将其转换为 `ub_address_span_bytes`。该地址跨度可能漏掉尾部填充或预留空间，仅用作诊断。编译状态以最终退出结果为准，峰值仍使用 `peak_bytes`。
 - 真机采集时再返回 `launches_per_call=1`、`profiler_name` 与无参数 `launch` 闭包，闭包只发射选定 kernel。脚本保留各轮原始 profiler 文件。若已有可信的 profiler 导出，适配器也可以直接提供 `round_us`，并附原始证据。若编译成功而数值错误，保留 UB 观测和错误详情，性能指标为空。
 
 从 TA 仓根目录执行。适配器生成的工件需与 manifest 内声明的路径一致，建议优先保存原始编译和 profiler 文件。
@@ -118,9 +119,9 @@ python -m third_party.ascend.costmodel.npu_compare compare "$run/manifest.json" 
 
 ### 在算子内验证 TA 联合调优
 
-在 A5 的 Fused Attention 或 ZJ `_attn_fwd` 上使用同一组展开后的 `Config`，每个受支持 tile 保留 `(d,m)=(1,1)`，并按 [TA 接入示例](README.md#autotune-within-a-ub-budget-on-a5) 设置 `prune_configs_by["costmodel"]`。保留用例的正确性检查和原有 benchmarker。全量组用 `top_k=1.0`，联合组用目标比例，两组固定 `ub_budget_bytes`、VF、输入、早期剪枝和其他编译条件。每组用独立进程和空的 `TRITON_CACHE_DIR` 采集冷启动墙钟，同一次搜索允许基线复用已编译产物。
+按 [A5 集成说明](README.md#a5-autotune-and-max_autotune) 使用原始算子，选择所有初始配置都能确认 UB 溢出的输入。固定输入、tiling、早期剪枝和硬件，保留正确性检查。默认组无需指定策略，扩增后两种模型都运行，候选比例 100%。可选对照组只修改性能模型的 `top_k`。分别使用空缓存记录墙钟时间。
 
-从 `best_config` 记录最终组合，从返回 kernel 的 `metadata.autotune_ub_peak_bits` 记录最终编译峰值。回传两组的实际编译次数、`do_bench` 候选数、基线编译和回退次数、调优墙钟、实测最优命中及 `T_selected / T_best(B) - 1`。联合策略会在主候选全部失败时回退，因此实际尝试数可能超过初始 shortlist。离线重放用于诊断误筛，实际 `@triton.autotune` 跑测用于评估调优成本。
+从 `ub_rescue_results` 读取配置、预测与容量，从 `configs_timings` 和 `best_config` 读取成功测速与最终选择。单独收集编译器成功分配峰值、失败需求量和实际下发参数，按配置配对。分开统计预测超限、实际溢出、有效性能分数、后端调用、实际测速和回退。独立的离线预算模拟见上一节。
 
 ## 4. 验收回传和精度迭代
 

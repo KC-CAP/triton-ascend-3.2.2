@@ -11,7 +11,9 @@ _RECOVERY_OPTIONS = {
 }
 _ERROR = re.compile(
     r"^(?:loc\([^\r\n]*\):\s*|[\w./+-]+:\s*)?(?:(?:fatal |LLVM )?error:\s*|\[(?:ERROR|FATAL)\]\s*)(.*)$", re.I)
-_PIPELINE_SUMMARY = re.compile(r"Failed to run BiSheng(?:IR|HIR) pipeline[.!]?", re.I)
+# These wrappers accompany a concrete diagnostic. Never infer overflow from a wrapper alone.
+_PIPELINE_SUMMARY = re.compile(
+    r"Failed to run (?:BiSheng(?:IR|HIR)|BiShengIR regbase|buildFinalHIVMPipelines) pipeline[.!]?", re.I)
 _UB_OVERFLOW = re.compile(
     r"ub overflow, requires (\d{1,20}) bits while (\d{1,20}) bits available[.!]?"
     r"(?: \(possible reason: [^\r\n]*\))?", re.I)
