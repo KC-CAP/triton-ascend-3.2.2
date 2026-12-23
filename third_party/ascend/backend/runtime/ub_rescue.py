@@ -74,8 +74,15 @@ def rescue(tuner, args, kwargs):
         def lower(cv, base=base):
             summary["adapter_calls"] += 1
             try:
-                return _materialize_costmodel_input(tuner.fn, _candidate(base, cv), tuner.nargs, launch,
-                                                    adapter_only=True)
+                metadata = {}
+                ir = _materialize_costmodel_input(tuner.fn, _candidate(base, cv), tuner.nargs, launch,
+                                                  adapter_only=True, adapter_metadata=metadata)
+                active = metadata.get(adapter.DYNAMIC)
+                if active is None:
+                    return ir
+                if bool(active) != cv[adapter.DYNAMIC]:
+                    summary["route_changes"] += 1
+                return adapter.LoweredLayout(ir, bool(active))
             except (RuntimeError, ValueError, TypeError, KeyError, OSError, AttributeError) as error:
                 summary["adapter_failures"] += 1
                 if summary["adapter_failures"] == 1:

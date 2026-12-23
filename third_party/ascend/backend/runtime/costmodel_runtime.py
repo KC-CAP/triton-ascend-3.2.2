@@ -257,7 +257,7 @@ def costmodel_compile_params(options):
         if value is not None)
 
 
-def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, *, adapter_only=False):
+def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, *, adapter_only=False, adapter_metadata=None):
     """Run the launch binder through optimized TTIR or stop at the TA adapter."""
     from triton import knobs
     from triton._C.libtriton import ir
@@ -301,6 +301,8 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, *, adap
         result = stages["ttadapter"](module, metadata)
         if not isinstance(result, str):
             raise ValueError("no TTAdapter IR for the selected route")
+        if adapter_metadata is not None:
+            adapter_metadata["enable_dynamic_cv_pipeline"] = metadata.get("enable_dynamic_cv_pipeline")
         return result
     ttir = str(module)
 

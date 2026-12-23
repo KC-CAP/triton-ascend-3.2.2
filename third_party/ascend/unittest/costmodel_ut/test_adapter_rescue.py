@@ -86,7 +86,7 @@ def _load_tuner(monkeypatch, config_count, failure):
     calls = []
     fake = ModuleType("triton.backends.ascend.runtime.costmodel_runtime")
 
-    def frontend(fn, config, args, launch, *_, adapter_only):
+    def frontend(fn, config, args, launch, *_, adapter_only, adapter_metadata=None):
         assert adapter_only and model.VF not in launch and model.STAGES not in launch
         calls.append(config.kwargs)
         return DMA
@@ -181,7 +181,9 @@ def test_rescue_after_all_overflow_only_and_cache(monkeypatch, count):
     assert len(tuner.ub_rescue_results) == 6270
     assert all(row["attempted"] and row["predicted_us"] == 1.0 for row in tuner.ub_rescue_results.values())
     assert tuner.ub_rescue_stats["benchmarked"] == 55 * 9 * 3
-    assert tuner.ub_rescue_stats["predicted_over"] == 6270 - 55 * 9 * 3
+    # Only the non-DynamicCV route adds a second copy for preload.
+    predicted_within = (1 + 54 * 2) * 9 * 3
+    assert tuner.ub_rescue_stats["predicted_over"] == 6270 - predicted_within
 
 
 def test_normal_and_mixed_failures_do_not_expand(monkeypatch):
