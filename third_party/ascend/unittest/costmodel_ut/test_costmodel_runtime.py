@@ -86,8 +86,8 @@ class CostmodelRuntimeTest(unittest.TestCase):
         backend = ns(add_stages=stages, load_dialects=lambda c: None, get_codegen_implementation=lambda o: {},
                      get_module_map=lambda: {})
         fn = ns(pre_run_hooks=[], debug=False, arg_names=["x"],
-                device_caches=[(None, None, ns(arch="Ascend950"), backend, lambda *a, **kw: ({}, {}, kw))],
-                _pack_args=lambda b, kw, *a: (ns(**kw), {}, {}, {}),
+                device_caches=[(None, None, ns(arch="Ascend950"), backend, lambda *a, **kw:
+                                ({}, {}, kw))], _pack_args=lambda b, kw, *a: (ns(**kw), {}, {}, {}),
                 ASTSource=lambda *a: ns(language="tt", make_ir=lambda *a: "source"))
         config = ns(kwargs={}, all_kwargs=lambda: {"enable_dynamic_cv_pipeline": True}, pre_hook=None)
         modules = {
