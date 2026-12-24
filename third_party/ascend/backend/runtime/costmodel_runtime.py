@@ -258,7 +258,7 @@ def costmodel_compile_params(options):
 
 
 def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, *, adapter_only=False):
-    """Stop at TTIR for scoring or at the one supplemental TTAdapter for UB."""
+    """Stop at TTIR for scoring or at the requested CV layout for UB."""
     from triton import knobs
     from triton._C.libtriton import ir
     from triton.runtime.autotuner import Heuristics

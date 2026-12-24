@@ -28,7 +28,7 @@ spec = importlib.util.spec_from_file_location("host_capture", RUNTIME.parent / "
 capture = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = capture
 spec.loader.exec_module(capture)
-capture_original, collecting = capture.capture_original, capture.collecting
+trial_scope, trial_phase = capture.trial_scope, capture.trial_phase
 DMA = """
 func.func @kernel(%input: memref<?xf32>) {
   %buf = memref.alloc() : memref<64xf32, #hivm.address_space<ub>>
@@ -105,6 +105,7 @@ def _load_tuner(monkeypatch, config_count, failure):
     fake.score_rescue_configs = score
     fake.select_costmodel_configs = lambda *a: pytest.fail("100% must not prune")
     monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    monkeypatch.setitem(sys.modules, "triton.backends.ascend.ub_capture", capture)
     for module, fields in (("triton.compiler.errors", ["CompileTimeAssertionFailure", "MLIRCompilationError"]),
                            ("triton.runtime.errors", ["OutOfResources"]), ("triton.backends.ascend.reuse.context",
                                                                            ["exact_request_scope"])):
@@ -117,7 +118,7 @@ def _load_tuner(monkeypatch, config_count, failure):
     async_triton = SimpleNamespace(
         AsyncCompileMode=lambda _: nullcontext(SimpleNamespace(raw_futures=[], future_kernels={})))
     ns = dict(
-        vars(rescue_module), capture_original=capture_original, collecting=collecting, builtins=builtins, time=time,
+        vars(rescue_module), trial_scope=trial_scope, trial_phase=trial_phase, builtins=builtins, time=time,
         math=math, functools=functools, ThreadPoolExecutor=ThreadPoolExecutor, triton=async_triton,
         nullcontext=nullcontext, _remove_deprecated_npu_options=dict,
         knobs=SimpleNamespace(autotuning=SimpleNamespace(print=False), ascend=SimpleNamespace(bench_method="cpu")))
@@ -143,7 +144,9 @@ def _load_tuner(monkeypatch, config_count, failure):
 
     def run(*args, **kwargs):
         if model.DYNAMIC not in kwargs:
-            assert collecting.get() is not False or tuner.costmodel_options.get("enable_ub") is False
+            if failure != "success":
+                assert trial_phase.get() == "original" or (tuner.costmodel_options or {}).get("enable_ub") is False
+            assert kwargs.get("ascend_ub_trial") == trial_phase.get()
             if failure == "success":
                 return "original"
             exc = ValueError("compile")
@@ -152,7 +155,8 @@ def _load_tuner(monkeypatch, config_count, failure):
                 error.ascend_ub_failure = FAILURE
                 raise exc from error
             raise exc
-        assert not collecting.get()
+        expanded = getattr(tuner, "_in_ub_rescue", False) and (tuner.costmodel_options or {}).get("enable_ub", True)
+        assert trial_phase.get() == kwargs.get("ascend_ub_trial") == ("expanded" if expanded else None)
         assert kwargs["BLOCK"] == 64
         if kwargs[model.PRELOAD] or (kwargs.get("num_stages") != 1 and dict(kwargs.get(model.MODE, ())).get("ub") != 1):
             raise ValueError("simulated vendor overflow")
@@ -184,10 +188,14 @@ def test_rescue_after_all_overflow_only_and_cache(monkeypatch, count):
         assert tuner._run_autotune(0, vf_fusion_mode="all-op") == "ub-aware-op"
     assert not calls
     assert tuner.ub_rescue_stats["candidates"] == 6270
-    assert tuner.ub_rescue_stats["retained"] == tuner.ub_rescue_stats["scored"] == 6270
+    assert tuner.ub_rescue_stats["retained"] == tuner.ub_rescue_stats["scored"] == 55 * 9 * 3
     assert tuner.ub_rescue_stats["score_calls"] == 1
     assert len(tuner.ub_rescue_results) == 6270
-    assert all(row["attempted"] and row["predicted_us"] == 1.0 for row in tuner.ub_rescue_results.values())
+    for row in tuner.ub_rescue_results.values():
+        assert row["attempted"] == row["ub_eligible"] == (row["predicted_over"] is False)
+        assert row["predicted_us"] == (1.0 if row["ub_eligible"] else None)
+        if row["attempted"]:
+            assert row["predicted_bytes"] == row["capacity_bytes"]
     assert tuner.ub_rescue_stats["benchmarked"] == 55 * 9 * 3
     # Vector-only has no DynamicCV route. Preload remains active.
     predicted_within = 55 * 9 * 3
@@ -230,7 +238,7 @@ def test_no_recursion_after_all_rescue_candidates_fail(monkeypatch):
 
 
 @pytest.mark.parametrize("ub,perf", [(True, False), (False, True), (False, False)])
-def test_independent_models_do_not_change_the_default_pool(monkeypatch, ub, perf):
+def test_only_ub_opt_out_bypasses_the_budget(monkeypatch, ub, perf):
     tuner, calls = _load_tuner(monkeypatch, 1, "overflow")
     tuner.costmodel_options = {"enable_ub": ub, "enable_perf": perf}
 
@@ -241,7 +249,7 @@ def test_independent_models_do_not_change_the_default_pool(monkeypatch, ub, perf
     tuner._run_autotune(0)
     assert not calls
     assert tuner.ub_rescue_stats["scored"] == (6270 if perf else 0)
-    assert tuner.ub_rescue_stats["retained"] == 6270
+    assert tuner.ub_rescue_stats["retained"] == (55 * 9 * 3 if ub else 6270)
     assert tuner.ub_rescue_stats["unknown"] == (0 if ub else 6270)
 
 
@@ -295,11 +303,11 @@ def test_no_extra_vendor_probe_and_async_context():
     assert capture.capture_command(cmd, "") == (cmd, "unsupported_dump_flags")
     actual, reason = capture.capture_command(cmd, flags)
     assert not reason and actual[1] == "--mlir-print-ir-before=hivm-plan-memory"
-    assert not collecting.get()
-    with capture_original(True):
-        with ThreadPoolExecutor(max_workers=1, initializer=collecting.set, initargs=(collecting.get(), )) as executor:
-            assert executor.submit(collecting.get).result()
-    assert not collecting.get()
+    assert not trial_phase.get()
+    with trial_scope("original"):
+        with ThreadPoolExecutor(max_workers=1, initializer=trial_phase.set, initargs=(trial_phase.get(), )) as executor:
+            assert executor.submit(trial_phase.get).result()
+    assert not trial_phase.get()
 
 
 def test_rescue_only_lowers_once_on_mixed_kernel_and_caches_winner(monkeypatch):
@@ -310,6 +318,165 @@ def test_rescue_only_lowers_once_on_mixed_kernel_and_caches_winner(monkeypatch):
     for _ in range(2):
         assert tuner._run_autotune(0) == "ub-aware-op"
     assert len(calls) == 1 and calls[0]["BLOCK"] == 64
-    assert tuple(calls[0][key] for key in model.SLOTS) == (2, 2, 1)
+    assert tuple(calls[0][key] for key in model.SLOTS) == (3, 2, 1)
     assert tuner.ub_rescue_stats["adapter_calls"] == tuner.ub_rescue_stats["adapter_route_mismatch"] == 1
     assert tuner.ub_rescue_stats["unknown_alternate_route_mismatch"] == 114
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_tiling_order_and_early_stop(monkeypatch, fallback):
+    tuner, calls = _load_tuner(monkeypatch, 1, "overflow")
+    rescue = tuner._run_autotune.__globals__["rescue"]
+    Config = tuner._run_autotune.__globals__["Config"]
+    evidence = FAILURE[1:]
+    tuner._ub_failures = {
+        Config({"BLOCK": block}, num_stages=stage): ((required, 256), *evidence)
+        for block, stage, required in [(16, 1, 500), (64, 2, 305), (32, 1, 270), (64, 1, 260)]
+    }
+    visited = []
+
+    def bench(*args, configs, **kwargs):
+        block = configs[0].kwargs["BLOCK"]
+        visited.append(block)
+        if block == 64 and fallback:
+            return {config: float("inf") for config in configs}
+        return {config: 1.0 for config in configs}
+
+    tuner._batch_bench = bench
+    timings = rescue(tuner, (0, ), {})
+    assert list(dict.fromkeys(visited)) == ([64, 32] if fallback else [64])
+    assert {c.kwargs["BLOCK"] for c in timings} == ({32} if fallback else {64})
+    summary = tuner.ub_rescue_stats
+    assert summary["tilings"] == 3 and summary["tilings_attempted"] == 1 + fallback
+    assert summary["candidates"] == len(tuner.ub_rescue_results) == 6270 * (1 + fallback)
+    assert summary["cv_requests"] == 55 * (1 + fallback)
+    assert not calls
+
+
+def test_tuning_mode_independent_of_capture_flags():
+    cmd = ["bishengir-compile", "input", "--enable-triton-kernel-compile=true", "-o", "bin"]
+    help_text = "--enable-tuning-mode  Enable tuning mode"
+    result, reason = capture.capture_command(cmd, help_text)
+    assert reason == "unsupported_dump_flags" and result.count("--enable-tuning-mode=true") == 1
+    assert not any("tuning-mode" in arg for arg in cmd)
+    result, reason = capture.capture_command(
+        [*cmd[:2], "--enable-tuning-mode=false", *cmd[2:]],
+        help_text + " --mlir-print-ir-before= --mlir-print-ir-module-scope --mlir-disable-threading")
+    assert reason is None and result[-2:] == ["-o", "bin"]
+    assert [x for x in result if "tuning-mode" in x] == ["--enable-tuning-mode=true"]
+    with pytest.warns(RuntimeWarning, match="hidden by vendor fallback"):
+        assert capture.capture_command(cmd, "--enable-tuning-mode-other")[0] == cmd
+
+
+def test_expanded_trials_disable_retry_without_dumping_ir():
+    cmd = ["bishengir-compile", "input", "--enable-triton-kernel-compile=true", "-o", "bin"]
+    flags = "--enable-tuning-mode --mlir-print-ir-before= --mlir-print-ir-module-scope --mlir-disable-threading"
+    trial, reason = capture.capture_command(cmd, flags, phase="expanded")
+    assert reason == "expanded_trial"
+    assert trial == [*cmd[:2], "--enable-tuning-mode=true", *cmd[2:]]
+    assert capture.capture_command(cmd, flags, phase=None) == (cmd, "capture_disabled")
+    with pytest.raises(RuntimeError, match="requires --enable-tuning-mode"):
+        capture.capture_command(cmd, "", phase="expanded")
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_expanded_failure_dropped_before_bench_and_winner_restores_fallback(monkeypatch, parallel):
+    tuner, _ = _load_tuner(monkeypatch, 2, "overflow")
+    tuner.compile_parallel = parallel
+    tuner.costmodel_options = {"enable_perf": False}
+    original = tuner.fn.run
+    rows = [({model.STAGES: 1, model.PRELOAD: False, model.DYNAMIC: False, model.VF: vf},
+             SimpleNamespace(peak=128, reason="test", source=0)) for vf in ("all-op", "ub-aware-op")]
+    monkeypatch.setattr(model, "predict", lambda *args, **kwargs: iter(rows))
+    calls, measured = [], []
+
+    def run(*args, **kwargs):
+        if model.DYNAMIC not in kwargs:
+            return original(*args, **kwargs)
+        phase = trial_phase.get()
+        assert kwargs.get("ascend_ub_trial") == phase
+        calls.append((phase, kwargs[model.VF]))
+        if phase == "expanded" and kwargs[model.VF] == "all-op":
+            raise ValueError("simulated vendor overflow")
+        return kwargs[model.VF]
+
+    def bench(fn, **kwargs):
+        measured.append((trial_phase.get(), fn()))
+        return 1.0
+
+    tuner.fn.run = run
+    tuner.do_bench = bench
+    assert tuner._run_autotune(0) == "ub-aware-op"
+    assert tuner._run_autotune(0) == "ub-aware-op"
+    assert measured == [("expanded", "ub-aware-op")]
+    assert calls.count(("expanded", "all-op")) == 1
+    assert calls[-2:] == [(None, "ub-aware-op")] * 2
+    assert "ascend_ub_trial" not in tuner.best_config.all_kwargs()
+    assert trial_phase.get() is None and not tuner._in_ub_rescue
+
+
+def test_empty_ub_pool_skips_scoring_and_bench(monkeypatch):
+    tuner, calls = _load_tuner(monkeypatch, 1, "overflow")
+    monkeypatch.setitem(globals(), "FAILURE", (FAILURE[0], FAILURE[1], FAILURE[2], None, "missing_local_snapshot"))
+    with pytest.raises(RuntimeError, match="no valid timings"):
+        tuner._run_autotune(0)
+    assert not trial_phase.get() and not calls
+    assert tuner.ub_rescue_stats["unknown"] == tuner.ub_rescue_stats["ub_filtered"] == 6270
+    assert tuner.ub_rescue_stats["score_calls"] == tuner.ub_rescue_stats["benchmarked"] == 0
+    assert not any(row["attempted"] for row in tuner.ub_rescue_results.values())
+
+
+def test_original_batch_and_final_launch_have_different_retry_scopes(monkeypatch):
+    tuner, _ = _load_tuner(monkeypatch, 2, "success")
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append((trial_phase.get(), kwargs.get("ascend_ub_trial")))
+        return "success"
+
+    tuner.fn.run = run
+    assert tuner._run_autotune(0) == "success"
+    assert calls[:-1] and all(pair == ("original", "original") for pair in calls[:-1])
+    assert calls[-1] == (None, None)
+    assert tuner._run_autotune(0) == "success"
+    assert calls[-1] == (None, None)
+    assert not trial_phase.get()
+
+
+def test_one_original_success_prevents_expansion(monkeypatch):
+    tuner, _ = _load_tuner(monkeypatch, 2, "overflow")
+    original = tuner.fn.run
+    trials = set()
+
+    def run(*args, **kwargs):
+        if trial_phase.get():
+            trials.add(kwargs["num_stages"])
+        if kwargs.get("num_stages") == 2:
+            return original(*args, **kwargs)
+        return "original"
+
+    tuner.fn.run = run
+    assert tuner._run_autotune(0) == "original"
+    assert trials == {2, 3} and tuner.best_config.num_stages == 3
+    assert not tuner.ub_rescue_stats and not tuner.ub_rescue_results
+
+
+def test_unknown_and_overflow_are_never_bench_fallback(monkeypatch):
+    tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
+    tuner.costmodel_options = {"top_k": 0.5}
+    rows = [({model.STAGES: 1, model.PRELOAD: False, model.DYNAMIC: False, model.VF: str(i)},
+             SimpleNamespace(peak=size, reason="test", source=0)) for i, size in enumerate((257, None, 256, 128))]
+    monkeypatch.setattr(model, "predict", lambda *args, **kwargs: iter(rows))
+    mod = sys.modules["triton.backends.ascend.runtime.costmodel_runtime"]
+    mod.select_costmodel_configs = lambda configs, *_: (configs[:1], configs[1:])
+    batches = []
+
+    def bench(*args, configs, **kwargs):
+        batches.append([cfg.kwargs[model.VF] for cfg in configs])
+        return {configs[0]: float("inf") if len(batches) == 1 else 1.}
+
+    tuner._batch_bench = bench
+    assert tuner._run_autotune(0) == "3"
+    assert batches == [["2"], ["3"]]
+    assert tuner.ub_rescue_stats["ub_filtered"] == 2
+    assert tuner.ub_rescue_stats["ub_eligible"] == 2

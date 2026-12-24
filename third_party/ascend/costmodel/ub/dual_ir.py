@@ -1,4 +1,4 @@
-"""Absolute A5 UB projections. Never read required bytes or lower a candidate."""
+"""Absolute A5 UB projections. Each distinct mixed CV schedule shares one TTAdapter across backend settings."""
 from __future__ import annotations
 
 import re
@@ -58,6 +58,7 @@ class _Front:
 
     def __init__(self, ir, alignment):
         model = AdapterModel(ir)
+        self.buffers = model.buffers
         self.mixed = (model._mixed or "hivm.tightly_coupled_buffer" in ir
                       or bool(re.search(r'\bmix_mode\s*=\s*"mix"|\blinalg\.(?:batch_)?matmul_transpose_[ab]\b', ir)))
         self.coupled = set(re.findall(r"#hivm\.tightly_coupled_buffer<(\d+)>", ir))
@@ -68,17 +69,24 @@ class _Front:
             if loc:
                 self.locations[loc].append(obj)
         self.selects = Counter()
+        self.physical = Counter()
         if "arith.select" in ir:
             for fn in _functions(ir):
                 try:
-                    entries, _, groups = preplan._function_entries(fn, alignment, {})
+                    entries, access, groups = preplan._function_entries(fn, alignment, {})
                 except UnsupportedModelError:
                     continue
                 self.selects.update(_family_key(entries, g) for g in groups)
+                offset = ir.count("\n", 0, ir.index(fn))
+                sizes = {obj.start: obj.size for obj in self.buffers or ()}
+                for group in groups:
+                    physical = {sizes.get(offset + access[k].definition) for k in group}
+                    if len(physical) == 1 and None not in physical:
+                        self.physical[(len(group), physical.pop())] += 1
 
 
 def opposite_options(source):
-    """Keep the original backend settings. 221 exposes the vector select chain."""
+    """Validate a legacy single-layout replay manifest only."""
     options = {k: source[k] for k in (STAGES, AUTO, MODE, PRELOAD, VF) if source.get(k) is not None}
     if source.get(DYNAMIC):
         return {**options, DYNAMIC: False}
@@ -92,14 +100,15 @@ class _Bank:
     alignment: int
     coupled: str
     location: str | None
+    copies: int
+    logical: int
 
 
-def _new_banks(ir, function, alignment):
+def _new_banks(ir, function, alignment, front):
     """Extract explicit vector-side storage only. Never sum both halves of a mixed kernel."""
-    front = AdapterModel(ir)
     if not front.buffers:
         raise UnsupportedModelError("alternate_dynamic_geometry")
-    definitions = {obj.start: obj for obj in front.buffers if obj.staged}
+    definitions = {obj.start: obj for obj in front.buffers if obj.staged or obj.op in ("memref.alloc", "memref.alloca")}
     lines, locations = ir.splitlines(), _locations(ir)
     matches = list(preplan._FUNCTION.finditer(ir))
     for index, match in enumerate(matches):
@@ -113,12 +122,16 @@ def _new_banks(ir, function, alignment):
         consumed = set()
         families = [(1, sorted(g)) for g in sorted(groups, key=lambda g: min(g))]
         families.extend((2, [name]) for name, facts in access.items() if facts.coupled)
+        # A single slot has no arith.select. Keep those plain UB allocations
+        # separate from both the select families and the coupled buffers.
+        grouped = {name for _, names in families for name in names}
+        families.extend((0, [name]) for name in access if name not in grouped)
         for axis, names in families:
             starts = [offset + access[name].definition for name in names]
             if not any(i in definitions for i in starts):
                 continue
             if (not all(i in definitions for i in starts) or consumed.intersection(names)
-                    or axis == 1 and len(names) != 2):
+                    or axis == 1 and len(names) not in (2, 3)):
                 raise UnsupportedModelError("alternate_slot_mapping")
             consumed.update(names)
             sizes = {definitions[i].size for i in starts}
@@ -126,42 +139,54 @@ def _new_banks(ir, function, alignment):
             origins = {_location(lines[i], locations) for i in starts} - {None}
             if len(sizes) != 1 or len(aligns) != 1 or len(origins) > 1:
                 raise UnsupportedModelError("alternate_slot_geometry")
-            yield _Bank(axis, sizes.pop(), aligns.pop(), access[names[0]].coupled, next(iter(origins), None))
+            logical = {geometry[name].size_bytes for name in names}
+            if len(logical) != 1:
+                raise UnsupportedModelError("alternate_slot_geometry")
+            yield _Bank(axis, sizes.pop(), aligns.pop(), access[names[0]].coupled, next(iter(origins), None),
+                        len(names), logical.pop())
         if any(offset + facts.definition in definitions and k not in consumed for k, facts in access.items()):
             raise UnsupportedModelError("alternate_unmapped_bank")
 
 
-class _Schedule:
-    """Rebuild the pipeline banks on the original HIVM lifetime timeline."""
+class _Layout:
+    """A candidate's actual TTAdapter. One record per observed storage family."""
 
-    def __init__(self, model, ir, active):
-        if len(model.scopes) != 1:
-            raise UnsupportedModelError("alternate_scope_ambiguous")
-        scope = model.scopes[0]
-        names = {fn.partition("(")[0] for fn in _functions(ir)}
-        common = names & model.names
+    def __init__(self, ir, active, names, alignment, front=None):
+        common = {fn.partition("(")[0] for fn in _functions(ir)} & names
         if len(common) != 1:
             raise UnsupportedModelError("alternate_function_mismatch")
-        alternate_front = _Front(ir, model.alignment)
-        if not ir.strip() or not alternate_front.mixed:
+        self.name = common.pop()
+        self.front = front or _Front(ir, alignment)
+        if not self.front.mixed:
             raise UnsupportedModelError("alternate_not_mixed")
+        if not active and ("hivm.tightly_coupled_buffer" in ir or "ssbuffer.if" in ir):
+            raise UnsupportedModelError("alternate_static_mapping")
+        banks = list(_new_banks(ir, self.name, alignment, self.front)) if active else []
+        self.vector = [b for b in banks if b.axis == 1]
+        self.plain = [b for b in banks if not b.axis]
+        self.cross = {b.coupled: b for b in banks if b.axis == 2}
+        if len(self.cross) != sum(b.axis == 2 for b in banks):
+            raise UnsupportedModelError("alternate_cross_mapping")
+
+
+class _Schedule:
+    """Project observed banks into one baseline HIVM function, not requested counts."""
+
+    def __init__(self, scope, before, after, active):
         self.replaced = set()
         self.extra = []
         self.single = set()
         self.static_loads = set()
+        self.resized = {}
         if not active:
-            # Collapse proved select families to one backing buffer. Keep
-            # the communication payload even after removing its rotation.
-            if (scope.banks != set(scope.selects) or not (scope.banks or scope.cross)
-                    or "hivm.tightly_coupled_buffer" in ir or "ssbuffer.if" in ir):
+            if scope.banks != set(scope.selects):
                 raise UnsupportedModelError("alternate_static_mapping")
             for group in scope.groups:
                 self.replaced.update(group - {min(group)})
                 self.single.add(min(group))
             self.single.update(scope.cross)
-            # A collapsed bank may become an ordinary DMA destination again.
             for name in self.single:
-                matches = alternate_front.locations.get(scope.locations[name], ())
+                matches = after.front.locations.get(scope.locations[name], ())
                 if len(matches) > 1:
                     raise UnsupportedModelError("alternate_lineage_conflict")
                 if matches and matches[0].load:
@@ -169,48 +194,121 @@ class _Schedule:
             if any(e.alias_group for e in scope.entries if e.entry_id in self.single):
                 raise UnsupportedModelError("alternate_alias")
             return
-        banks = list(_new_banks(ir, common.pop(), model.alignment))
-        if not banks or scope.banks:
-            raise UnsupportedModelError("alternate_slot_mapping")
-        for bank in banks:
-            matched = [
-                e for e in scope.entries if (bank.coupled and scope.access[e.entry_id].coupled == bank.coupled) or (
-                    bank.location and scope.locations[e.entry_id] == bank.location)
-            ]
-            if matched:
-                if (len(matched) != 1 or matched[0].size_bytes != bank.size or matched[0].alias_group
-                        or matched[0].entry_id in self.replaced):
-                    raise UnsupportedModelError("alternate_lineage_conflict")
-                self.replaced.add(matched[0].entry_id)
-            self.extra.append(bank)
-        if any(f.coupled and k not in self.replaced for k, f in scope.access.items()):
+
+        vector = not scope.name.endswith("_mix_aic")
+        if before is None:
+            # Only count each explicit TCB allocation once. A select family
+            # already represents all of its materialized slots.
+            if scope.banks or not (after.cross or after.vector):
+                raise UnsupportedModelError("alternate_slot_mapping")
+            banks = list(after.cross.values())
+            if vector:
+                banks += after.vector + after.plain
+            for bank in banks:
+                matched = [
+                    e for e in scope.entries if (bank.coupled and scope.access[e.entry_id].coupled == bank.coupled) or (
+                        bank.location and scope.locations[e.entry_id] == bank.location)
+                ]
+                if matched:
+                    if (len(matched) != 1 or matched[0].size_bytes != bank.size or matched[0].alias_group
+                            or matched[0].entry_id in self.replaced):
+                        raise UnsupportedModelError("alternate_lineage_conflict")
+                    self.replaced.add(matched[0].entry_id)
+                self.extra.append(bank)
+            if any(f.coupled and k not in self.replaced for k, f in scope.access.items()):
+                raise UnsupportedModelError("alternate_cross_mapping")
+            return
+
+        if before.name != after.name:
+            raise UnsupportedModelError("alternate_function_mismatch")
+        if vector:
+            self._vector(scope, before, after)
+        self._cross(scope, before, after)
+
+    def _vector(self, scope, before, after):
+        # Use geometry multisets, not temporary SSA names. AIV splitting
+        # sometimes reverts. Compare both projected and original geometry.
+        families = [_family_key(scope.entries, group) for group in scope.groups]
+        if None in families:
+            raise UnsupportedModelError("vector_slot_mapping")
+        observed = Counter((size, count) for count, size in families)
+        for attr in ("size", "logical"):
+            if observed == Counter((getattr(b, attr), b.copies) for b in before.vector):
+                break
+        else:
+            raise UnsupportedModelError("vector_slot_mapping")
+
+        def geometry(layout):
+            return Counter((getattr(b, attr), b.copies) for b in layout.vector + layout.plain)
+
+        old, new = geometry(before), geometry(after)
+        if old == new:
+            return
+        if set(scope.selects) != scope.banks:
+            raise UnsupportedModelError("vector_slot_mapping")
+        # A chain may collapse to a singleton. If the baseline itself had
+        # no chain we cannot identify its backing store by size alone.
+        removed, added = old - new, new - old
+        if sum(removed.values()) != sum(added.values()):
+            raise UnsupportedModelError("vector_slot_mapping")
+        for (size, copies), n in removed.items():
+            targets = [count for (sz, count), num in added.items() if sz == size and num == n]
+            groups = [g for g in scope.groups if _family_key(scope.entries, g) == (copies, size)]
+            if len(targets) != 1 or len(groups) != n:
+                raise UnsupportedModelError("vector_slot_mapping")
+            del added[(size, targets[0])]
+            for g in groups:
+                self.replaced.update(g - {min(g)})
+                self.resized[min(g)] = (targets[0], g)
+
+    def _cross(self, scope, before, after):
+        # Cross-core IDs are allocated on both halves of the mixed kernel.
+        # Use the original ID to infer the physical geometry for new IDs.
+        prior, current = before.cross, after.cross
+        ids = {scope.access[e.entry_id].coupled: e for e in scope.entries if e.entry_id in scope.cross}
+        if (set(ids) != set(prior) or len(ids) != len(scope.cross)
+                or any(f.coupled and name not in scope.cross for name, f in scope.access.items())):
             raise UnsupportedModelError("alternate_cross_mapping")
+        shapes = {}
+        for key, bank in prior.items():
+            entry = ids[key]
+            if (entry.size_bytes not in (bank.size, bank.logical) or entry.fixed_count != 1 or entry.alias_group):
+                raise UnsupportedModelError("cross_slot_multiplicity")
+            if key in current and current[key].logical != bank.logical:
+                raise UnsupportedModelError("alternate_lineage_conflict")
+            shapes.setdefault(bank.logical, set()).add((entry.size_bytes, entry.alignment_bytes))
+            if key not in current:
+                self.replaced.add(entry.entry_id)
+        if prior and not current:
+            raise UnsupportedModelError("alternate_cross_mapping")
+        for key, bank in current.items():
+            if key in prior:
+                continue
+            matches = shapes.get(bank.logical, set())
+            if len(matches) != 1:
+                raise UnsupportedModelError("alternate_cross_mapping")
+            size, alignment = next(iter(matches))
+            self.extra.append(replace(bank, size=size, alignment=alignment))
 
     def apply(self, scope, entries, requested):
-        cv, ub, preload, _ = requested
-        if cv[0]:
-            if cv[-1]:
-                raise UnsupportedModelError("outer_loop_schedule")
-            if cv[3] != 1:
-                raise UnsupportedModelError("gm_staging_dependency")
-            if any(cv[axis] != 2 and not any(b.axis == axis for b in self.extra) for axis in (1, 2)):
-                raise UnsupportedModelError("alternate_axis_unobserved")
-        # Line numbers from the second TTAdapter are unrelated to HIVM.
-        # Reserve new cross-iteration banks over the full original scope.
+        _, ub, preload, _ = requested
         lifetime = (LifeInterval(0, max(e.lifetimes[0].end for e in scope.entries)), )
         result = []
         for entry in entries:
-            if entry.entry_id in self.replaced:
-                continue
             if entry.entry_id in self.single:
                 copies = max(ub, 2 if preload else 1) if entry.entry_id in self.static_loads else 1
                 entry = replace(entry, fixed_count=copies, lifetimes=lifetime, origin="collapsed_cv_bank")
+            if entry.entry_id in self.resized:
+                copies, group = self.resized[entry.entry_id]
+                intervals = [e.lifetimes[0] for e in scope.entries if e.entry_id in group]
+                union = LifeInterval(min(i.start for i in intervals), max(i.end for i in intervals))
+                entry = replace(entry, fixed_count=copies, lifetimes=(union, ), origin="vector_select")
             result.append(entry)
         for index, bank in enumerate(self.extra):
-            origin = "alternate_vector" if bank.axis == 1 else "alternate_cross"
+            origin = "alternate_cross" if bank.axis == 2 else "alternate_vector"
             result.append(
                 MemoryEntry(f"cv_bank_{index}", bank.size, lifetime, bank.alignment, multiplicity_kind="fixed",
-                            fixed_count=cv[bank.axis], origin=origin))
+                            fixed_count=bank.copies, origin=origin))
         return tuple(result)
 
 
@@ -249,7 +347,8 @@ class _Scope:
         families = Counter(_family_key(self.entries, g) for g in self.groups)
         for group in self.groups:
             key = _family_key(self.entries, group)
-            if (key and front.selects[key] == families[key] and not group.intersection(self.cross)
+            if (key and (front.selects[key] == families[key] or front.physical[key] == families[key])
+                    and not group.intersection(self.cross)
                     and all(not group.intersection(other) for other in self.groups if other != group)
                     and all(not e.alias_group and e.fixed_count == 1 for e in self.entries if e.entry_id in group)):
                 self.selects.update(dict.fromkeys(group, group))
@@ -340,8 +439,8 @@ class _Baseline:
         if failure.capacity <= 0 or failure.capacity > hardware.capacity_bytes:
             raise UnsupportedModelError("invalid_capacity")
         self.alignment = hardware.alignment_bytes
-        self.schedule = None
-        self.route_error = "cv_route_dependency"
+        self.ir = failure.ir
+        self.layout = None
         self.capacity = failure.capacity
         self.key = _key(failure.options)
         self.front = _Front(failure.ir, hardware.alignment_bytes)
@@ -373,14 +472,22 @@ class _Baseline:
             self.front.mixed = True
         self.plans = {}
 
-    def forecast(self, key, explain):
+    def compare(self, ir, active):
+        after = _Layout(ir, active, self.names, self.alignment)
+        if not active and not any(s.banks or s.cross for s in self.scopes):
+            raise UnsupportedModelError("alternate_static_mapping")
+        if self.key[0][0] and active and self.layout is None:
+            self.layout = _Layout(self.ir, True, self.names, self.alignment, self.front)
+        if len(self.scopes) > 1 and {s.name for s in self.scopes} != {after.name + "_mix_aic", after.name + "_mix_aiv"}:
+            raise UnsupportedModelError("alternate_scope_ambiguous")
+        return {scope.name: _Schedule(scope, self.layout if active else None, after, active) for scope in self.scopes}
+
+    def forecast(self, key, explain, schedules=None):
         peak = 0
         trace = []
-        opposite = self.front.mixed and self.key[0][0] != key[0][0]
-        if opposite and self.schedule is None:
-            raise UnsupportedModelError(self.route_error)
         for scope in self.scopes:
-            entries, removed = scope.project(self.key, key, self.front.mixed, self.schedule if opposite else None)
+            schedule = schedules[scope.name] if schedules else None
+            entries, removed = scope.project(self.key, key, self.front.mixed, schedule)
             if entries not in self.plans:
                 self.plans[entries] = plan_lite(entries, multibuffer_num=1, ub_capacity_bytes=self.capacity,
                                                 entry_graph_complete=False)
@@ -398,7 +505,7 @@ class _Baseline:
                                  coupled=v.coupled, vf=v.vf, uses=sorted(v.uses))
                             for k, v in scope.access.items()
                         }))
-        if opposite:
+        if schedules:
             return Forecast(peak, "alternate_cv_projection", self.index, tuple(trace))
         return Forecast(peak, "absolute_projection" if key != self.key else "absolute_baseline", self.index,
                         tuple(trace))
@@ -408,6 +515,7 @@ class Baselines:
     """One tiling. Never splice objects from different original attempts."""
 
     def __init__(self, failures, *, lower=None):
+        self.lower = None
         self.models = []
         self.cache = {}
         failures = tuple(failures)
@@ -423,28 +531,75 @@ class Baselines:
             except (ValueError, TypeError, IndexError, KeyError, OverflowError):
                 self.reason = "unsupported_ir"
 
-        if (lower and self.models and all(m.front.mixed for m in self.models)
-                and len({m.key[0][0]
-                         for m in self.models}) == 1):
-            options = opposite_options(failures[self.models[0].index].options)
-            auxiliary = lower(options)
-            for model in self.models:
-                if auxiliary is None:
-                    model.route_error = "alternate_lower_failed"
-                elif auxiliary[1] is not options[DYNAMIC]:
-                    model.route_error = "alternate_route_mismatch"
-                else:
-                    try:
-                        model.schedule = _Schedule(model, auxiliary[0], auxiliary[1])
-                    except UnsupportedModelError as error:
-                        model.route_error = str(error).partition(" for %")[0].replace(" ", "_")
-                    except (ValueError, TypeError, IndexError, KeyError, OverflowError):
-                        model.route_error = "unsupported_alternate_ir"
+        self.lower = lower if self.models and all(m.front.mixed for m in self.models) else None
+        self.originals = {m.key[0]: m.ir for m in self.models}
+        self.source = failures[self.models[0].index].options if self.models else {}
+        self.reverted = set()
+        self.layouts = {}
+        self.schedules = {}
+
+    def _prepare(self, cv):
+        if cv in self.layouts:
+            return self.layouts[cv]
+        if cv in self.originals:
+            result = (self.originals[cv], None)
+        else:
+            opts = {k: self.source[k] for k in (STAGES, AUTO, MODE, PRELOAD, VF) if self.source.get(k) is not None}
+            opts[DYNAMIC] = cv[0]
+            if cv[0]:
+                opts.update(zip((*SLOTS, OUTER), cv[1:]))
+            data = self.lower(opts)
+            if not data or not data[0]:
+                result = (None, "alternate_lower_failed")
+            elif data[1] is not cv[0]:
+                result = (None, "alternate_route_mismatch")
+                # TA can revert DynamicCV, leaving only request attributes.
+                # Never borrow a static prediction on the flag alone.
+                if cv[0] and data[1] is False and "ssbuffer.insertionOptimization" in data[0]:
+                    static, _ = self._prepare((False, ))
+                    pattern = (r", ssbuffer\.(?:insertionOptimization|"
+                               r"(?:inter_core|intra|load_store)_buf_count = \d+ : i32)(?=[,}])")
+                    stripped = re.sub(pattern, "", data[0])
+                    if static and static.strip() == stripped.strip():
+                        self.reverted.add(cv)
+                        result = (static, None)
+            else:
+                result = (data[0], None)
+        self.layouts[cv] = result
+        return result
+
+    def _compare(self, model, cv):
+        if not self.lower or model.key[0] == cv:
+            return None
+        key = (model.index, cv)
+        if key not in self.schedules:
+            text, reason = self._prepare(cv)
+            schedule = None
+            if not reason:
+                try:
+                    schedule = model.compare(text, cv[0])
+                except UnsupportedModelError as error:
+                    reason = str(error).partition(" for ")[0].replace(" ", "_")
+                except (ValueError, TypeError, IndexError, KeyError, OverflowError):
+                    reason = "unsupported_alternate_ir"
+            self.schedules[key] = (schedule, reason)
+        schedule, reason = self.schedules[key]
+        if reason:
+            raise UnsupportedModelError(reason)
+        return schedule
 
     def forecast(self, options, *, explain=False):
         key = _key(options)
         if not explain and key in self.cache:
             return self.cache[key]
+        if self.lower and key[0] not in self.originals:
+            self._prepare(key[0])
+            if key[0] in self.reverted:
+                static = self.forecast({**options, DYNAMIC: False}, explain=explain)
+                result = replace(static, reason="verified_static_revert") if static.peak is not None else static
+                if not explain:
+                    self.cache[key] = result
+                return result
         # A matching original structure takes precedence. Disagreement within
         # one tier must not be resolved by choosing the smallest peak.
         tiers = defaultdict(list)
@@ -455,7 +610,7 @@ class Baselines:
             available = []
             for model in tiers[tier]:
                 try:
-                    available.append(model.forecast(key, explain))
+                    available.append(model.forecast(key, explain, self._compare(model, key[0])))
                 except UnsupportedModelError as error:
                     result = Forecast(None, str(error), model.index)
             if available:

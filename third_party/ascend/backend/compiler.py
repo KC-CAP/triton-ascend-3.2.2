@@ -1229,20 +1229,19 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             _compile_option_list += ["--enable-hivm-batch-matmul"]
         cmd_list = ([npu_compiler_path, ttadapter_path] + _compile_option_list + ["-o", bin_file])
 
+        from .ub_capture import capture_command, extract_snapshot
+
+        phase = getattr(opt, "ascend_ub_trial", None)
+        capture_reason = "capture_disabled"
+        if phase and not getattr(opt, "enable_tla_mode", False) and (
+                phase == "expanded" or metadata.get("block_batching") is None):
+            from .utils import _probe_bishengir_compile_help
+
+            cmd_list, capture_reason = capture_command(cmd_list, _probe_bishengir_compile_help(), phase=phase)
         if opt.debug or knobs.autotuning.print:
             print_cmd_list = cmd_list.copy()
             print_cmd_list[1], print_cmd_list[-1] = _get_dump_paths(metadata["hash"], ttadapter_path, bin_path)
             print(f"[DEBUG] cmd_list: {shlex.join(print_cmd_list)}")
-
-        from .ub_capture import capture_command, collecting, extract_snapshot
-
-        capturing = (collecting.get() and _is_a5_target_arch(getattr(opt, "target_arch", ""))
-                     and not getattr(opt, "enable_tla_mode", False) and metadata.get("block_batching") is None)
-        capture_reason = "capture_disabled"
-        if capturing:
-            from .utils import _probe_bishengir_compile_help
-
-            cmd_list, capture_reason = capture_command(cmd_list, _probe_bishengir_compile_help())
         try:
             ret = _run_vendor_npubin(cmd_list, env, opt, metadata, tmpdir, bin_path, cv_resources=True)
         except subprocess.CalledProcessError as error:
@@ -2038,6 +2037,14 @@ class AscendBackend(BaseBackend):
             # Frontend identity comes from the source.
             # A launch keyword alone cannot select TLA.
             object.__setattr__(options, "enable_tla_mode", frontend_kind == "tla")
+            phase = normalized_opts.get("ascend_ub_trial")
+            if phase in ("original", "expanded") and _is_a5_target_arch(self.target.arch):
+                from .ub_capture import trial_phase
+
+                # Include the trial phase in NPUOptions.hash() across the
+                # JIT -> compile options round trip, without a public switch.
+                if trial_phase.get() == phase:
+                    object.__setattr__(options, "ascend_ub_trial", phase)
             if (not options.enable_tla_mode and not options.is_pure_simt and not options.ir_override
                     and self.target.arch.lower().startswith("ascend910b")):
                 from .ub_recovery import a2_ub_recovery_options

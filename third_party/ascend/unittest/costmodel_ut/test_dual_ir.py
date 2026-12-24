@@ -207,7 +207,7 @@ PIPELINED = MODULE + DYNAMIC_BODY + "\n}\n}"
 CV221 = {**ON, a.SLOTS[1]: 2, a.OUTER: False}
 
 
-def test_one_alternate_for_all_requests_and_no_delta():
+def test_one_lower_per_missing_cv_layout_and_no_delta():
     base = failure(front=STATIC)
     calls = []
 
@@ -216,16 +216,50 @@ def test_one_alternate_for_all_requests_and_no_delta():
         return PIPELINED, True
 
     rows = list(a.predict([base, replace(base, required=123456)], lower=lower))
-    assert calls == [CV221] and len(rows) == 6270
-    assert sum(p.reason == "alternate_cv_projection"
-               for _, p in rows) == 9 * 19 * 2  # VF changes need separate evidence
-    assert {p.peak for opts, p in rows if a.cv_key(opts) == a.cv_key(CV221) and opts[a.VF] == OFF[a.VF]} == {320, 384}
+    assert len(rows) == 6270
+    assert len(calls) == len({a.cv_key(c) for c in calls}) == 54
+    assert all(c[a.DYNAMIC] and c[a.STAGES] == 1 for c in calls)
+    assert sum(p.reason == "alternate_cv_projection" for _, p in rows) == 54 * 19 * 2
+    # The fixture contains exactly two selected buffers and one coupled
+    # allocation, even when the request asks for three of each.
+    assert {p.peak for opts, p in rows if opts[a.DYNAMIC] and opts[a.VF] == OFF[a.VF]} == {256, 320}
     model = Baselines([base], lower=lower)
     assert model.forecast(OFF).peak == 64
-    assert model.forecast({**ON, a.SLOTS[0]: 1}).peak == 192
-    assert model.forecast(CV221).peak == 320
-    assert model.forecast({**CV221, a.SLOTS[2]: 3}).reason == "gm_staging_dependency"
-    assert model.forecast({**CV221, a.OUTER: True}).reason == "outer_loop_schedule"
+    assert model.forecast(CV221).peak == 256
+    assert model.forecast({**CV221, a.SLOTS[2]: 3}).peak == 256
+    assert model.forecast({**CV221, a.OUTER: True}).peak == 256
+
+
+def test_exact_layout_not_requested_slots_and_isolated_errors():
+    original = failure(DYNAMIC_BODY, CV221, PIPELINED)
+    third = PIPELINED.replace(
+        "%cross =", f"""%third = memref.alloc() : {UB}
+%three = arith.select %cond, %slot, %third : {UB}
+%cross =""")
+    calls = []
+
+    def lower(options):
+        calls.append(a.cv_key(options))
+        if options.get(a.OUTER):
+            return None
+        return (third if options[a.SLOTS[0]] == 3 else PIPELINED), True
+
+    model = Baselines([original], lower=lower)
+    assert model.forecast(CV221).peak == 192 and not calls
+    assert model.forecast({**CV221, a.SLOTS[0]: 3}).peak == 256
+    assert model.forecast({**CV221, a.SLOTS[1]: 3}).peak == 192
+    for mode in a.VF_MODES:
+        assert model.forecast({**CV221, a.OUTER: True, a.VF: mode}).reason == "alternate_lower_failed"
+    assert len(calls) == 3
+
+
+def test_revert_must_match_static_ir():
+    reverted = STATIC.replace('256 : i32>>}', '256 : i32>>, ssbuffer.insertionOptimization}')
+    model = Baselines([failure(front=STATIC)], lower=lambda opts: (reverted, False))
+    assert model.forecast(CV221).reason == "verified_static_revert"
+    assert model.forecast(CV221).peak == model.forecast(OFF).peak
+    model = Baselines([failure(front=STATIC)], lower=lambda opts: (reverted + "other", False))
+    assert model.forecast(CV221).reason == "alternate_route_mismatch"
 
 
 def test_reverse_and_existing_routes():
@@ -238,8 +272,9 @@ def test_reverse_and_existing_routes():
         return STATIC, False
 
     model = Baselines([dynamic], lower=lower)
-    assert calls == [OFF]
+    assert not calls
     assert model.forecast(OFF).peak == 128
+    assert calls == [OFF]
     assert model.forecast(CV221).peak == 192
     assert Baselines([static, dynamic], lower=lower).forecast(OFF).peak == 64
     Baselines([failure()], lower=lower)
@@ -273,8 +308,47 @@ def test_alternate_replay_checks_options_and_freezes_input(tmp_path):
     manifest.write_text(json.dumps(info))
     replay.freeze(manifest, requests, tmp_path / "out", trace=True)
     data = json.loads((tmp_path / "out/frozen.json").read_text())
-    assert len(data["input_sha256"]) == 5 and data["rows"]["J001"]["predicted_B"] == 320
+    assert len(data["input_sha256"]) == 5 and data["rows"]["J001"]["predicted_B"] == 256
     info["alternate"]["options"] = ON
     manifest.write_text(json.dumps(info))
     with pytest.raises(ValueError, match="opposite"):
         replay.freeze(manifest, requests, tmp_path / "bad")
+
+
+def test_full_matrix_archived_routes_fail_closed(tmp_path):
+    from third_party.ascend.unittest.costmodel_ut import full_matrix
+    (tmp_path / "base").write_text(STATIC)
+    (tmp_path / "dynamic").write_text(PIPELINED)
+    (tmp_path / "local").write_text(failure().preplan)
+    layouts = [dict(options=cv, ttadapter="dynamic", effective_dynamic=True) for cv in a.cv_variants() if cv[a.DYNAMIC]]
+    info = dict(id="B000", ttadapter="base", preplan="local", options=OFF, target="Ascend950", capacity_B=192,
+                layouts=layouts)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(info))
+    out = tmp_path / "matrix"
+    result = full_matrix.run(manifest, out)
+    assert result["layouts"] == 55 and result["candidates"] == 6270
+    assert result["predicted"] == 2090
+    assert result["frozen_sha256"] == replay._digest(out / "ub/frozen.json")
+    assert len((out / "predictions.csv").read_text(encoding="utf-8-sig").splitlines()) == 6271
+    info["layouts"].pop()
+    manifest.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="no TTIR"):
+        full_matrix.run(manifest, tmp_path / "partial")
+
+
+def test_multiple_scopes_project_physical_vector_size():
+    # The front has two 64-byte logical allocations. HIVM has two
+    # 32-byte physical allocations, and the Cube function has no vector slots.
+    header = MODULE.replace("@kernel()", "@kernel_mix_aiv()")
+    local = header + DYNAMIC_BODY.replace("16xf32", "8xf32") + "\n}\nfunc.func @kernel_mix_aic() {\n"
+    local += DYNAMIC_BODY[DYNAMIC_BODY.index("%cross ="):].replace("16xf32", "8xf32") + "\n}\n}"
+    front = PIPELINED.replace("%left =", "scope.scope : () -> () {\n%left =").replace(
+        "\n}\n}", "\n} {hivm.tcore_type = #hivm.tcore_type<VECTOR>}\nscope.scope : () -> () {\n"
+        "} {hivm.tcore_type = #hivm.tcore_type<CUBE>}\n}\n}")
+    third = front.replace("%cross =", f"%new = memref.alloc() : {UB}\n"
+                          f"%more = arith.select %cond, %slot, %new : {UB}\n%cross =")
+    record = replace(failure(DYNAMIC_BODY, CV221, front), preplan=local)
+    model = Baselines([record], lower=lambda opts: (third, True))
+    assert model.forecast(CV221).peak == 96
+    assert model.forecast({**CV221, a.SLOTS[0]: 3}).peak == 128

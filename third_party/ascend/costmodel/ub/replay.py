@@ -11,7 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 from statistics import mean
 
-from .adapter import Failure
+from .adapter import Failure, cv_key
 from .dual_ir import Baselines, opposite_options
 
 
@@ -29,13 +29,31 @@ def _write(path, data):
 
 
 def freeze(manifest, requests, output, trace=False):
-    """One original attempt plus an optional opposite TTAdapter. No candidate backend evidence."""
+    """One original attempt plus optional TTAdapters keyed by exact CV request."""
     info = _load(manifest)
     tt, pm = (manifest.parent / info[k] for k in ("ttadapter", "preplan"))
     record = Failure(0, info["capacity_B"], tt.read_text(encoding="utf-8"), info["options"],
                      pm.read_text(encoding="utf-8"), None, info["target"])
     inputs = [manifest, tt, pm, requests]
     lower = None
+    if "layouts" in info and "alternate" in info:
+        raise ValueError("choose layouts or a legacy alternate")
+    if "layouts" in info:
+        layouts = {}
+        for extra in info["layouts"]:
+            cv = cv_key(extra["options"])
+            if cv in layouts or cv == cv_key(info["options"]):
+                raise ValueError("duplicate or original layout")
+            path = manifest.parent / extra["ttadapter"]
+            if path.resolve() == pm.resolve():
+                raise ValueError("candidate layout must be a TTAdapter")
+            inputs.append(path)
+            layouts[cv] = (path, extra["effective_dynamic"])
+
+        def lower(options):
+            item = layouts.get(cv_key(options))
+            return (item[0].read_text(encoding="utf-8"), item[1]) if item else None
+
     if "alternate" in info:
         extra = info["alternate"]
         if extra["options"] != opposite_options(info["options"]):
@@ -46,6 +64,8 @@ def freeze(manifest, requests, output, trace=False):
         inputs.append(path)
 
         def lower(options):
+            if cv_key(options) != cv_key(extra["options"]):
+                return None
             return path.read_text(encoding="utf-8"), extra["effective_dynamic"]
 
     model = Baselines([record], lower=lower)

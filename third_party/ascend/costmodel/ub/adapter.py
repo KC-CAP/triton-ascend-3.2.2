@@ -394,7 +394,7 @@ class AdapterModel:
 
 
 def predict(failures, *, lower=None):
-    """Prepare at most one opposite schedule before enumerating candidates."""
+    """Lower each missing CV layout once per tiling, then share it across backend requests."""
     from .dual_ir import Baselines
     baselines = Baselines(failures, lower=lower)
     for cv in cv_variants():

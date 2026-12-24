@@ -61,7 +61,7 @@ from .dsl_analysis.vv_parser_options import (resolve_vv_parser_v2_enabled, resol
 from .utils import get_byte_per_numel, is_valid_axis_name, valid_axis_names
 from .ubtuner import UBTuner, get_origin_fn
 from .vector_axes import VectorAxes
-from ..ub_capture import capture_original, collecting
+from ..ub_capture import trial_phase, trial_scope
 from .ub_rescue import NoCompiledConfigs, launch_options, overflow_record, rescue
 
 # Import CV autotune components
@@ -2167,7 +2167,7 @@ class AutoTilingTuner(Autotuner):
             policy = {"enable_ub": True, "enable_perf": True, "top_k": 1.0, **(self.costmodel_options or {})}
             self.costmodel_options = policy
             key.append(("costmodel", tuple(sorted((name, repr(value)) for name, value in policy.items()))))
-            key.append(("a5_adapter_rescue", target.arch))
+            key.append(("a5_adapter_rescue", (target.arch, "ub-first-v3")))
 
         key = tuple(key)
         if key not in self.cache:
@@ -2272,10 +2272,7 @@ class AutoTilingTuner(Autotuner):
         key = self.generate_key_and_configs(*args, **kwargs)
         self._ub_failures = {}
         try:
-            capture = key not in self.cache and self._a5_adapter_rescue and (
-                self.costmodel_options or {}).get("enable_ub", True)
-            with capture_original(capture):
-                return self._tune_and_launch(key, *args, **kwargs)
+            return self._tune_and_launch(key, *args, **kwargs)
         except Exception:
             if not self._ub_failures or not all(self._ub_failures.values()):
                 raise
@@ -2302,6 +2299,7 @@ class AutoTilingTuner(Autotuner):
         did_benchmark = False
         disk_cache_hit = False
         single_config_cache_pending = False
+        original_ub = cache_miss and self._a5_adapter_rescue and (self.costmodel_options or {}).get("enable_ub", True)
         if cache_miss:
             self.ub_rescue_stats = {}
             self.ub_rescue_results = {}
@@ -2318,7 +2316,11 @@ class AutoTilingTuner(Autotuner):
                     nonlocal did_benchmark
                     did_benchmark = True
                     bench_start = time.time()
-                    timings = self._batch_bench(*args, configs=pruned_configs, **kwargs)
+                    # The internal kwarg separates JIT and negative cache keys.
+                    # Never let a previous fallback binary satisfy an original trial.
+                    trial = dict(kwargs, ascend_ub_trial="original") if original_ub else kwargs
+                    with trial_scope("original" if original_ub else None):
+                        timings = self._batch_bench(*args, configs=pruned_configs, **trial)
                     bench_end = time.time()
                     self.bench_time = bench_end - bench_start
                     self.cache[key] = builtins.min(timings, key=timings.get)
@@ -2379,8 +2381,11 @@ class AutoTilingTuner(Autotuner):
         try:
             from triton.backends.ascend.reuse.context import exact_request_scope
 
-            exact = getattr(config, "_ascend_ub_rescued", False)
-            with exact_request_scope() if exact else nullcontext():
+            single_trial = single_config_cache_pending and original_ub
+            if single_trial:
+                final_kwargs["ascend_ub_trial"] = "original"
+            exact = single_trial or getattr(config, "_ascend_ub_rescued", False)
+            with trial_scope("original" if single_trial else None), exact_request_scope() if exact else nullcontext():
                 ret = self.fn.run(*args, **final_kwargs)
             if single_config_cache_pending:
                 self.cache[key] = config
@@ -2614,8 +2619,8 @@ class AutoTilingTuner(Autotuner):
             failed_submission = None
             try:
                 with (
-                        ThreadPoolExecutor(max_workers=max_workers, initializer=collecting.set,
-                                           initargs=(collecting.get(),)) as executor,
+                        ThreadPoolExecutor(max_workers=max_workers, initializer=trial_phase.set,
+                                           initargs=(trial_phase.get(),)) as executor,
                         triton.AsyncCompileMode(executor) as mode,
                 ):
                     for config, fn in kernels_call.items():
@@ -3103,7 +3108,7 @@ def autotune(configs, key, prune_configs_by=None, reset_to_zero=None, restore_va
     :param prune_configs_by: a dict of functions that are used to prune configs, fields:
         'perf_model': performance model used to predicate running time with different configs, returns running time
         'costmodel': Ascend policy with independent enable_ub and enable_perf switches.
-            Both models default to on for A5 rescue. Float top_k=1.0 scores and retains all candidates.
+            Both models default to on for A5 rescue. Float top_k=1.0 keeps every UB-eligible candidate.
             Automatic UB rescue follows confirmed overflow of the original pool.
         'top_k': number of configs to bench
         'early_config_prune'(optional): a function used to do early prune (eg, num_stages). It takes configs:List[Config] as its input, and returns pruned configs.

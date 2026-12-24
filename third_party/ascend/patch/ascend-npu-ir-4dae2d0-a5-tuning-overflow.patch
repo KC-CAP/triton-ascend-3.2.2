@@ -1,0 +1,15 @@
+diff --git a/bishengir/lib/Tools/bishengir-compile/regbase/BiShengIRCompileMain.cpp b/bishengir/lib/Tools/bishengir-compile/regbase/BiShengIRCompileMain.cpp
+--- a/bishengir/lib/Tools/bishengir-compile/regbase/BiShengIRCompileMain.cpp
++++ b/bishengir/lib/Tools/bishengir-compile/regbase/BiShengIRCompileMain.cpp
+@@ -850,6 +850,11 @@
+                                              config, "buildFinalHIVMPipelines");
+     }
+     if (!success) {
++      // The Triton tuner owns UB recovery for this attempt. Keep the
++      // original diagnostic and do not change any compiler options.
++      if (hasUboverflow && config.getEnableTritonKernelCompile() &&
++          config.getEnableTuningMode())
++        break;
+       if (hasVectorizationPipelineFailure &&
+           config.getEnableOptimizeScalarTransfers()) {
+         config.setEnableOptimizeScalarTransfers(false);

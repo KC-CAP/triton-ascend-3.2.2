@@ -1,11 +1,12 @@
-"""Collect one local PlanMemory input in the original A5 compiler process."""
+"""Isolate A5 UB trials and capture PlanMemory input only for the original pool."""
 import re
+import warnings
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 from .ub_recovery import _text, parse_ub_overflow
 
-collecting = ContextVar("ascend_collect_ub", default=False)
+trial_phase = ContextVar("ascend_ub_trial_phase", default=None)
 _HEADER = re.compile(r"^// -----// IR Dump ([^\n]+)\n", re.M)
 _PASS = re.compile(r"\(hivm-plan-memory(?:-regbase)?\)")
 _LOCAL = re.compile(r"memref\.alloca?\([^\n]*#hivm\.address_space<ub>")
@@ -13,16 +14,29 @@ _END = re.compile(r"^}[ \t]*(?:loc\([^\n]*\))?[ \t]*\r?$", re.M)
 
 
 @contextmanager
-def capture_original(enabled):
-    token = collecting.set(enabled)
+def trial_scope(phase):
+    token = trial_phase.set(phase)
     try:
         yield
     finally:
-        collecting.reset(token)
+        trial_phase.reset(token)
 
 
-def capture_command(cmd, help_text):
-    """Do not probe pass names by retrying a failed compilation."""
+def capture_command(cmd, help_text, *, phase="original"):
+    """Disable UB fallback for both pools. Only the original needs an IR dump."""
+    if phase not in ("original", "expanded"):
+        return cmd, "capture_disabled"
+    triton_compile = "--enable-triton-kernel-compile=true" in cmd
+    if triton_compile and re.search(r"(?<![\w-])--enable-tuning-mode(?=[=\s]|$)", help_text):
+        cmd = [arg for arg in cmd if arg.split("=", 1)[0] != "--enable-tuning-mode"]
+        cmd.insert(2, "--enable-tuning-mode=true")
+    elif phase == "expanded":
+        raise RuntimeError("A5 UB rescue requires --enable-tuning-mode to benchmark exact candidates")
+    elif triton_compile:
+        warnings.warn("A5 compiler does not advertise --enable-tuning-mode. "
+                      "Original UB overflow may be hidden by vendor fallback.", RuntimeWarning)
+    if phase == "expanded":
+        return cmd, "expanded_trial"
     if any(arg.startswith("--mlir-print-ir-") for arg in cmd):
         return cmd, "external_dump_options"
     flags = ("--mlir-print-ir-before", "--mlir-print-ir-module-scope", "--mlir-disable-threading")
@@ -34,7 +48,8 @@ def capture_command(cmd, help_text):
         "--mlir-print-debuginfo"
     ] if "--mlir-print-debuginfo" in help_text and not any(arg.startswith("--mlir-print-debuginfo")
                                                            for arg in cmd) else []
-    return [*cmd, flags[0] + "=" + passes, *flags[1:], *extra], None
+    index = cmd.index("-o") if "-o" in cmd else len(cmd)
+    return [*cmd[:index], flags[0] + "=" + passes, *flags[1:], *extra, *cmd[index:]], None
 
 
 def extract_snapshot(error):
