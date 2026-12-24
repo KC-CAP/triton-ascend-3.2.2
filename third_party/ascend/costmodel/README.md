@@ -1,7 +1,7 @@
 # Ascend cost models
 
 The TTIR model estimates candidate kernel time. A5 automatic overflow rescue uses
-[TTAdapter UB estimates](A5_TTADAPTER_UB_RESCUE.md). The original
+[paired TTAdapter and pre-PlanMemory HIVM estimates](A5_TTADAPTER_UB_RESCUE.md). The original
 [PlanComputeBlock model](ub/README.md) remains available for separate analysis.
 
 ## TTIR performance
@@ -25,30 +25,36 @@ The pipeline uses vTriton's [TileMix](https://github.com/tilesim/vTriton/pull/44
 ## A5 autotune and max_autotune
 
 The A5 tuner uses the original pool first, including existing user pruning callbacks.
-Only confirmed UB overflow on **every** original candidate triggers one round of
+Only confirmed UB overflow on **every** original candidate triggers
 [three-feature expansion](A5_TTADAPTER_UB_RESCUE.md). Other targets bypass this path.
-The failed compilation supplies the effective UB capacity and the calibration point.
+The tuner tries tilings in order of smallest observed excess over capacity.
+It stops at the first tiling with valid measurements. Required bytes order the
+tilings. The model estimates each candidate's absolute peak from the IR pair.
 
-| `prune_configs_by["costmodel"]` | TTAdapter UB estimates | TTIR scores | Default candidate ratio |
+| `prune_configs_by["costmodel"]` | UB filtering | TTIR scores | Default candidate ratio |
 |---|---|---|---|
 | omitted, `True` or `{}` | yes | yes | 100% |
 | `{"enable_perf": False}` | yes | no | 100% |
 | `{"enable_ub": False}` | no | yes | 100% |
 | `False` | no | no | 100% |
 
-UB predictions are recorded for comparison. A prediction above capacity does
-not remove a candidate. At the default `top_k=1.0` the timing model runs and
-the entire expanded pool stays in enumeration order. Successful compilations
-reach the existing benchmarker. Check `ub_rescue_stats` for counts and
-`ub_rescue_results` for predictions keyed by Config. Missing scores are unknown.
+With UB filtering enabled, only known peaks at or below capacity advance
+to TTIR scoring and trial compilation. Unknown and over-budget candidates
+remain visible in `ub_rescue_results`. The default `top_k=1.0` keeps all
+UB-eligible candidates in enumeration order. Check `ub_rescue_stats` for
+counts and `ub_rescue_results` for predictions keyed by Config.
 
 For ranking experiments use `prune_configs_by={"costmodel": {"top_k": 0.5}}`.
 A fraction selects a share of scored candidates. An integer selects a count.
 Unscored candidates and ties within an equivalent input group remain eligible.
-If the first batch of selected configurations produces no usable measurements,
-the tuner tries the remaining candidates. Each tiling shares one performance TTIR.
+Only if the entire first selection produces no usable measurements does
+the tuner try the remaining UB-eligible groups. Each tiling shares one performance TTIR.
 Only the options supported by the native timing model distinguish scores.
 The A5 profile defaults to `ascend_davidv100.json` and accepts a `hardware_config` override.
+
+The [offline VF preview](ub/vf_partition.py) can replay the fusion pass and
+optionally check a VfSimulator instruction catalog. It never supplies runtime
+pruning decisions. Automatic tuning has no VfSimulator dependency.
 
 ## Host-only fused-attention smoke test
 
