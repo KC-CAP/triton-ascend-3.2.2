@@ -6,6 +6,7 @@ import builtins
 import functools
 import importlib.util
 import math
+import subprocess
 import sys
 import threading
 import time
@@ -21,6 +22,13 @@ from third_party.ascend.costmodel.ub import adapter as model
 pytestmark = pytest.mark.backend("none")
 ROOT = Path(__file__).resolve().parents[4]
 RUNTIME = ROOT / "third_party/ascend/backend/runtime"
+# Load the two stdlib-only modules without importing the native NPU extension.
+spec = importlib.util.spec_from_file_location("host_capture", RUNTIME.parent / "ub_capture.py",
+                                              submodule_search_locations=[str(RUNTIME.parent)])
+capture = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = capture
+spec.loader.exec_module(capture)
+capture_original, collecting = capture.capture_original, capture.collecting
 DMA = """
 func.func @kernel(%input: memref<?xf32>) {
   %buf = memref.alloc() : memref<64xf32, #hivm.address_space<ub>>
@@ -29,7 +37,12 @@ func.func @kernel(%input: memref<?xf32>) {
   %other = memref.alloc() : memref<2048xf32, #hivm.address_space<cbuf>>
 }
 """
-FAILURE = ((512, 256), DMA, {model.DYNAMIC: False, model.STAGES: 2, model.PRELOAD: False})
+DEVICE = """module attributes {hacc.target = #hacc.target<"Ascend950">,
+    dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<"UB_SIZE", 2048 : i32>,
+    #dlti.dl_entry<"UB_ALIGN_SIZE", 256 : i32>>} {
+"""
+MARKED = DMA.replace("  %view", "  annotation.mark %buf {hivm.multi_buffer = 2 : i32}\n  %view")
+FAILURE = ((512, 256), DMA, {model.DYNAMIC: False, model.STAGES: 2, model.PRELOAD: False}, DEVICE + MARKED + "}")
 
 
 def test_three_feature_matrix():
@@ -63,17 +76,10 @@ def test_vf_single_use_fanout_and_escape():
     assert [prepared.peak({model.VF: mode}) for mode in model.VF_MODES] == [512, 256, 768]
 
 
-def test_cv_uses_real_lowered_shape_and_calibration():
-    calls = []
-
-    def lower(cv):
-        calls.append(cv)
-        return DMA.replace("64xf32", str(64 * cv[model.SLOTS[0]]) + "xf32")
-
-    rows = list(model.predict([model.Failure(*FAILURE[0], *FAILURE[1:])], lower))
-    assert len(rows) == 6270 and len(calls) == 54
-    assert {peak for opts, _, peak in rows if opts.get(model.SLOTS[0]) == 3} == {768, 1536}
-    assert {peak for opts, _, peak in rows if not opts[model.DYNAMIC]} == {256, 512}
+def test_original_pair_only_no_calibration():
+    rows = list(model.predict([model.Failure(9999, 256, *FAILURE[1:])]))
+    assert len(rows) == 6270
+    assert {result.peak for opts, result in rows} == {256, 512}
 
 
 def _load_tuner(monkeypatch, config_count, failure):
@@ -89,7 +95,7 @@ def _load_tuner(monkeypatch, config_count, failure):
     def frontend(fn, config, args, launch, *_, adapter_only, adapter_metadata=None):
         assert adapter_only and model.VF not in launch and model.STAGES not in launch
         calls.append(config.kwargs)
-        return DMA
+        return DMA, False
 
     def score(fn, base, named_args, launch, candidates, policy, summary):
         summary["score_calls"] += 1
@@ -111,10 +117,10 @@ def _load_tuner(monkeypatch, config_count, failure):
     async_triton = SimpleNamespace(
         AsyncCompileMode=lambda _: nullcontext(SimpleNamespace(raw_futures=[], future_kernels={})))
     ns = dict(
-        vars(rescue_module), builtins=builtins, time=time, math=math, functools=functools,
-        ThreadPoolExecutor=ThreadPoolExecutor, triton=async_triton, nullcontext=nullcontext,
-        _remove_deprecated_npu_options=dict, knobs=SimpleNamespace(autotuning=SimpleNamespace(print=False),
-                                                                   ascend=SimpleNamespace(bench_method="cpu")))
+        vars(rescue_module), capture_original=capture_original, collecting=collecting, builtins=builtins, time=time,
+        math=math, functools=functools, ThreadPoolExecutor=ThreadPoolExecutor, triton=async_triton,
+        nullcontext=nullcontext, _remove_deprecated_npu_options=dict,
+        knobs=SimpleNamespace(autotuning=SimpleNamespace(print=False), ascend=SimpleNamespace(bench_method="cpu")))
     common = ROOT / "python/triton/runtime/autotuner.py"
     config = next(x for x in ast.parse(common.read_text()).body if getattr(x, "name", "") == "Config")
     exec(compile(ast.Module(body=[config], type_ignores=[]), str(common), "exec"), ns)  # noqa: S102
@@ -137,6 +143,7 @@ def _load_tuner(monkeypatch, config_count, failure):
 
     def run(*args, **kwargs):
         if model.DYNAMIC not in kwargs:
+            assert collecting.get() is not False or tuner.costmodel_options.get("enable_ub") is False
             if failure == "success":
                 return "original"
             exc = ValueError("compile")
@@ -145,6 +152,7 @@ def _load_tuner(monkeypatch, config_count, failure):
                 error.ascend_ub_failure = FAILURE
                 raise exc from error
             raise exc
+        assert not collecting.get()
         assert kwargs["BLOCK"] == 64
         if kwargs[model.PRELOAD] or (kwargs.get("num_stages") != 1 and dict(kwargs.get(model.MODE, ())).get("ub") != 1):
             raise ValueError("simulated vendor overflow")
@@ -174,15 +182,15 @@ def test_rescue_after_all_overflow_only_and_cache(monkeypatch, count):
     tuner, calls = _load_tuner(monkeypatch, count, "overflow")
     for _ in range(2):
         assert tuner._run_autotune(0, vf_fusion_mode="all-op") == "ub-aware-op"
-    assert len(calls) == 54
+    assert not calls
     assert tuner.ub_rescue_stats["candidates"] == 6270
     assert tuner.ub_rescue_stats["retained"] == tuner.ub_rescue_stats["scored"] == 6270
     assert tuner.ub_rescue_stats["score_calls"] == 1
     assert len(tuner.ub_rescue_results) == 6270
     assert all(row["attempted"] and row["predicted_us"] == 1.0 for row in tuner.ub_rescue_results.values())
     assert tuner.ub_rescue_stats["benchmarked"] == 55 * 9 * 3
-    # Only the non-DynamicCV route adds a second copy for preload.
-    predicted_within = (1 + 54 * 2) * 9 * 3
+    # Vector-only has no DynamicCV route. Preload remains active.
+    predicted_within = 55 * 9 * 3
     assert tuner.ub_rescue_stats["predicted_over"] == 6270 - predicted_within
 
 
@@ -203,7 +211,7 @@ def test_parallel_submission_and_negative_cache(monkeypatch):
     assert len(tuner._compile_failure_cache) == 2
     tuner.cache.clear()
     assert tuner._run_autotune(0) == "ub-aware-op"
-    assert len(calls) == 108
+    assert not calls
 
 
 def test_no_recursion_after_all_rescue_candidates_fail(monkeypatch):
@@ -231,7 +239,7 @@ def test_independent_models_do_not_change_the_default_pool(monkeypatch, ub, perf
 
     tuner._batch_bench = bench
     tuner._run_autotune(0)
-    assert len(calls) == (54 if ub else 0)
+    assert not calls
     assert tuner.ub_rescue_stats["scored"] == (6270 if perf else 0)
     assert tuner.ub_rescue_stats["retained"] == 6270
     assert tuner.ub_rescue_stats["unknown"] == (0 if ub else 6270)
@@ -263,3 +271,45 @@ def test_lower_ratio_preserves_unscored_and_retries_if_primary_fails(monkeypatch
     tuner._batch_bench = bench
     assert tuner._run_autotune(0) == "ub-aware-op"
     assert batches == [["max-parallel", "all-op"], ["ub-aware-op"]]
+
+
+def test_collect_only_matching_local_attempt():
+    header = "// -----// IR Dump Before PlanMemory (hivm-plan-memory) //----- //\n"
+    local = header + DEVICE + MARKED + "}\n"
+    workspace = local.replace("space<ub>", "space<gm>")
+    diag = 'loc("op":2:1): error: ub overflow, requires 4096 bits while 2048 bits available!\n'
+
+    def failed(message):
+        return subprocess.CalledProcessError(1, ["compiler"], output=b"", stderr=message.encode())
+
+    error = failed(workspace + local + diag)
+    assert capture.extract_snapshot(error) == (DEVICE + MARKED + "}", None)
+    assert error.stderr.strip() == diag.strip().encode()
+    for bad in (local + workspace + diag, local + diag + local + diag, local + "retrying with vf\n" + diag):
+        assert capture.extract_snapshot(failed(bad))[0] is None
+
+
+def test_no_extra_vendor_probe_and_async_context():
+    flags = "--mlir-print-ir-before= --mlir-print-ir-module-scope --mlir-disable-threading"
+    cmd = ["compiler"]
+    assert capture.capture_command(cmd, "") == (cmd, "unsupported_dump_flags")
+    actual, reason = capture.capture_command(cmd, flags)
+    assert not reason and actual[1] == "--mlir-print-ir-before=hivm-plan-memory"
+    assert not collecting.get()
+    with capture_original(True):
+        with ThreadPoolExecutor(max_workers=1, initializer=collecting.set, initargs=(collecting.get(), )) as executor:
+            assert executor.submit(collecting.get).result()
+    assert not collecting.get()
+
+
+def test_rescue_only_lowers_once_on_mixed_kernel_and_caches_winner(monkeypatch):
+    tuner, calls = _load_tuner(monkeypatch, 2, "overflow")
+    original = FAILURE[1].replace("%buf =", "linalg.matmul ins(%x, %y) outs(%z)\\n  %buf =")
+    monkeypatch.setitem(globals(), "FAILURE", (FAILURE[0], original, *FAILURE[2:]))
+    monkeypatch.setattr(model, "cv_variants", lambda: [{model.DYNAMIC: False}, {model.DYNAMIC: True}])
+    for _ in range(2):
+        assert tuner._run_autotune(0) == "ub-aware-op"
+    assert len(calls) == 1 and calls[0]["BLOCK"] == 64
+    assert tuple(calls[0][key] for key in model.SLOTS) == (2, 2, 1)
+    assert tuner.ub_rescue_stats["adapter_calls"] == tuner.ub_rescue_stats["adapter_route_mismatch"] == 1
+    assert tuner.ub_rescue_stats["unknown_alternate_route_mismatch"] == 114

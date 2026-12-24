@@ -69,6 +69,39 @@ class CostmodelRuntimeTest(unittest.TestCase):
         self.assertAlmostEqual(self.cm.parse_latency("Estimated Time: 3.25 us"), 3.25)
         self.assertEqual(self.cm.parse_latency("noise"), float("inf"))
 
+    def test_supplemental_lowering_stops_at_adapter_and_reports_effective_route(self):
+        ns = types.SimpleNamespace
+        events = []
+
+        def lower(module, metadata):
+            events.append("ttadapter")
+            self.assertTrue(metadata["enable_dynamic_cv_pipeline"])
+            metadata["enable_dynamic_cv_pipeline"] = False
+            return "reverted layout"
+
+        def stages(table, options, language):
+            table.update(ttir=lambda m, md: events.append("ttir") or m, ttadapter=lower,
+                         npubin=lambda *a: self.fail("unexpected NPUIR compilation"))
+
+        backend = ns(add_stages=stages, load_dialects=lambda c: None, get_codegen_implementation=lambda o: {},
+                     get_module_map=lambda: {})
+        fn = ns(pre_run_hooks=[], debug=False, arg_names=["x"],
+                device_caches=[(None, None, ns(arch="Ascend950"), backend, lambda *a, **kw: ({}, {}, kw))],
+                _pack_args=lambda b, kw, *a: (ns(**kw), {}, {}, {}),
+                ASTSource=lambda *a: ns(language="tt", make_ir=lambda *a: "source"))
+        config = ns(kwargs={}, all_kwargs=lambda: {"enable_dynamic_cv_pipeline": True}, pre_hook=None)
+        modules = {
+            "triton": ns(knobs=ns(runtime=ns(debug=False), compilation=ns(instrumentation_mode=""))),
+            "triton._C.libtriton": ns(ir=ns(context=object, load_dialects=lambda c: None)),
+            "triton.runtime.autotuner": ns(Heuristics=type("Heuristics", (), {})),
+            "triton.runtime.jit": ns(JITFunction=ns),
+            "triton.runtime.driver": ns(driver=ns(active=ns(get_current_device=lambda: 0))),
+        }
+        with patch.dict(sys.modules, modules):
+            result = self.cm._materialize_costmodel_input(fn, config, {"x": 1}, {}, adapter_only=True)
+        self.assertEqual(result, ("reverted layout", False))
+        self.assertEqual(events, ["ttir", "ttadapter"])
+
     def test_rescue_shares_ttir_but_scores_all_distinct_inputs_at_full_ratio(self):
         from collections import Counter
 

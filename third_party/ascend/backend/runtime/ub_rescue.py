@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import copy
 import math
-import warnings
 from collections import Counter
 
 
@@ -54,11 +53,11 @@ def rescue(tuner, args, kwargs):
 
     adapter = _adapter()
     groups = {}
-    for config, (overflow, ir, options) in records.items():
+    for config, (overflow, *evidence) in records.items():
         base = copy.copy(config)
         base.kwargs = adapter.tiling_options(config.kwargs)
         base.num_stages = None
-        groups.setdefault(base, []).append(adapter.Failure(*overflow, ir, options))
+        groups.setdefault(base, []).append(adapter.Failure(*overflow, *evidence))
     # Detach the original set before any rescue compilation. Do not recurse
     # or cache the expanded pool's potentially very large failure IRs.
     tuner._ub_failures = {}
@@ -68,41 +67,44 @@ def rescue(tuner, args, kwargs):
     results = tuner.ub_rescue_results = {}
     scores, keys = {}, {}
     policy = tuner.costmodel_options or {}
-    for base, failures in groups.items():
-        capacity = min(f.capacity for f in failures)
+    for group_id, (base, failures) in enumerate(groups.items()):
+        capacities = {f.capacity for f in failures}
+        capacity = next(iter(capacities)) if len(capacities) == 1 else None
 
-        def lower(cv, base=base):
+        def lower(options, base=base):
             summary["adapter_calls"] += 1
             try:
-                metadata = {}
-                ir = _materialize_costmodel_input(tuner.fn, _candidate(base, cv), tuner.nargs, launch,
-                                                  adapter_only=True, adapter_metadata=metadata)
-                active = metadata.get(adapter.DYNAMIC)
-                if active is None:
-                    return ir
-                if bool(active) != cv[adapter.DYNAMIC]:
-                    summary["route_changes"] += 1
-                return adapter.LoweredLayout(ir, bool(active))
-            except (RuntimeError, ValueError, TypeError, KeyError, OSError, AttributeError) as error:
+                text, active = _materialize_costmodel_input(tuner.fn, _candidate(base, options), tuner.nargs, launch,
+                                                            adapter_only=True)
+            except Exception as error:
                 summary["adapter_failures"] += 1
-                if summary["adapter_failures"] == 1:
-                    warnings.warn(f"Could not materialize rescue TTAdapter, keeping unknowns: {error}", RuntimeWarning,
-                                  stacklevel=2)
+                summary["adapter_error_" + type(error).__name__] += 1
                 return None
+            if active is not options[adapter.DYNAMIC]:
+                summary["adapter_route_mismatch"] += 1
+            return text, active
 
-        rows = (adapter.predict(failures, lower) if policy.get("enable_ub", True) else
-                (({**cv, **back}, None, None) for cv in adapter.cv_variants() for back in adapter.backend_variants()))
+        rows = (adapter.predict(failures, lower=lower) if policy.get("enable_ub", True) else
+                (({**cv, **back}, None) for cv in adapter.cv_variants() for back in adapter.backend_variants()))
         candidates = []
-        for values, direct, peak in rows:
+        for request_id, (values, prediction) in enumerate(rows):
+            peak = prediction.peak if prediction else None
+            reason = prediction.reason if prediction else "ub_disabled"
+            if reason == "alternate_cv_projection":
+                summary["alternate_predictions"] += 1
             config = _candidate(base, values)
             candidates.append(config)
             summary["candidates"] += 1
             if peak is None:
                 summary["unknown"] += 1
+                summary["unknown_" + reason] += 1
             elif peak > capacity:
                 summary["predicted_over"] += 1
             results[config] = {
-                "direct_bytes": direct,
+                "candidate_id": (group_id, request_id),
+                "baseline_id": (group_id, prediction.source) if prediction and prediction.source is not None else None,
+                "reason": reason,
+                "direct_bytes": peak,
                 "predicted_bytes": peak,
                 "capacity_bytes": capacity,
                 "predicted_over": None if peak is None else peak > capacity,
@@ -146,5 +148,5 @@ def rescue(tuner, args, kwargs):
         tuner._in_ub_rescue = False
     summary["benchmarked"] = len(timings)
     if not timings:
-        raise RuntimeError(f"TTAdapter rescue produced no valid timings: {summary}")
+        raise RuntimeError(f"Dual-IR rescue produced no valid timings: {summary}")
     return timings

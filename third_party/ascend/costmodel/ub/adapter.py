@@ -1,8 +1,4 @@
-"""Static A5 TTAdapter UB estimates for a failed tuning request.
-
-No compiler calls or hardware imports. The estimate models changes in peak live
-storage, not the final placement performed by the vendor memory planner.
-"""
+"""A5 search space and TTAdapter data dependencies. Only the paired model predicts rescue peaks."""
 from __future__ import annotations
 
 import math
@@ -47,6 +43,9 @@ class Failure:
     capacity: int
     ir: str
     options: dict
+    preplan: str | None = None
+    capture_reason: str | None = None
+    target: str | None = None
 
 
 @dataclass
@@ -394,66 +393,11 @@ class AdapterModel:
         return peak + reserved or None
 
 
-@dataclass(frozen=True)
-class LoweredLayout:
-    ir: str
-    dynamic: bool
-
-
-class RouteCalibration:
-    """A residual is transferable only within the same lowering route."""
-
-    def __init__(self):
-        self.offsets = {}
-        self.seen = set()
-
-    def add(self, options, measured, direct):
-        route = bool(options.get(DYNAMIC))
-        self.seen.add(route)
-        if direct is not None and direct > 0 and measured > 0:
-            residual = measured - direct
-            self.offsets[route] = max(residual, self.offsets.get(route, residual))
-
-    def estimate(self, options, direct):
-        route = bool(options.get(DYNAMIC))
-        if direct is None or direct <= 0:
-            return None, "missing_direct"
-        if route in self.offsets:
-            peak = direct + self.offsets[route]
-            return (peak, "same_route_delta") if peak > 0 else (None, "nonpositive_delta")
-        if route not in self.seen and self.offsets:
-            # The CV pass changes the buffer decomposition. Do not carry
-            # either a positive or a negative offset across that boundary.
-            return direct, "cross_route_direct"
-        return None, "missing_baseline"
-
-
-def predict(failures, lower):
-    """Yield every request with its direct and calibrated peaks, in bytes.
-
-    lower(cv) stops at TTAdapter. No candidate truth or benchmark participates.
-    Use the largest residual among anchors on the same CV route only.
-    """
-    models = {}
-    calibration = RouteCalibration()
-    for record in failures:
-        model = AdapterModel(record.ir)
-        models[cv_key(record.options)] = model
-        base = model.peak(record.options)
-        calibration.add(record.options, record.required, base)
+def predict(failures, *, lower=None):
+    """Prepare at most one opposite schedule before enumerating candidates."""
+    from .dual_ir import Baselines
+    baselines = Baselines(failures, lower=lower)
     for cv in cv_variants():
-        effective = cv
-        model = models.get(cv_key(cv))
-        if model is None and calibration.offsets:
-            ir = lower(cv)
-            if isinstance(ir, LoweredLayout):
-                effective = {**cv, DYNAMIC: ir.dynamic}
-                ir = ir.ir
-            if ir:
-                model = AdapterModel(ir)
         for backend in backend_variants():
             values = {**cv, **backend}
-            options = {**effective, **backend}
-            direct = model.peak(options) if model else None
-            estimate, _ = calibration.estimate(options, direct)
-            yield values, direct, estimate
+            yield values, baselines.forecast(values)

@@ -257,8 +257,8 @@ def costmodel_compile_params(options):
         if value is not None)
 
 
-def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, *, adapter_only=False, adapter_metadata=None):
-    """Run the launch binder through optimized TTIR or stop at the TA adapter."""
+def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, *, adapter_only=False):
+    """Stop at TTIR for scoring or at the one supplemental TTAdapter for UB."""
     from triton import knobs
     from triton._C.libtriton import ir
     from triton.runtime.autotuner import Heuristics
@@ -298,12 +298,11 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, *, adap
     metadata = {**vars(options), "target": target}
     module = stages["ttir"](module, metadata)
     if adapter_only:
-        result = stages["ttadapter"](module, metadata)
-        if not isinstance(result, str):
-            raise ValueError("no TTAdapter IR for the selected route")
-        if adapter_metadata is not None:
-            adapter_metadata["enable_dynamic_cv_pipeline"] = metadata.get("enable_dynamic_cv_pipeline")
-        return result
+        # The DynamicCV pass may revert its request in metadata.
+        text = stages["ttadapter"](module, metadata)
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("missing supplemental TTAdapter")
+        return text, metadata.get("enable_dynamic_cv_pipeline")
     ttir = str(module)
 
     visible = [name for name, ty in signature.items() if ty != "constexpr"]

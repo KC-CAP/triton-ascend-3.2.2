@@ -89,13 +89,13 @@ return %result : tensor<16xf32>"""
     assert all(obj.staged and obj.end == 5 for obj in prepared.buffers)
 
 
-def test_prediction_receives_dynamic_flag_even_for_reused_baseline(monkeypatch):
+def test_missing_preplan_never_uses_adapter_or_required_bytes(monkeypatch):
     variants = [{a.DYNAMIC: state} for state in (False, True)]
     monkeypatch.setattr(a, "cv_variants", lambda: variants)
     monkeypatch.setattr(a, "backend_variants", lambda: [{a.STAGES: 1, a.PRELOAD: p} for p in (False, True)])
     base = a.Failure(200, 160, DMA, {a.DYNAMIC: False, a.STAGES: 1, a.PRELOAD: False})
-    rows = list(a.predict([base], lambda cv: DMA))
-    assert [p for _, _, p in rows] == [200, 264, 64, 64]
+    rows = list(a.predict([base]))
+    assert len(rows) == 4 and all(p.peak is None and p.reason == "missing_local_snapshot" for _, p in rows)
 
 
 def test_no_fabricated_slot_bytes_when_lowering_unchanged():
@@ -134,37 +134,6 @@ return %r : tensor<32xf32>"""
 
 def test_nested_view_and_source_index_do_not_mask_dynamic_destination():
     assert a.AdapterModel(MASK.replace("into tensor<8x16xf16>", "into tensor<?x16xf16>")).peak({}) is None
-
-
-def test_cross_route_uses_direct_peak_and_never_clips_same_route():
-    offsets = a.RouteCalibration()
-    off, on = {a.DYNAMIC: False}, {a.DYNAMIC: True}
-    offsets.add(off, 256, 1024)
-    assert offsets.estimate(on, 384) == (384, "cross_route_direct")
-    assert offsets.estimate(on, None) == (None, "missing_direct")
-    assert offsets.estimate(off, 400) == (None, "nonpositive_delta")
-    assert offsets.estimate(off, 1088) == (320, "same_route_delta")
-    offsets.add(on, 900, 700)
-    offsets.add(on, 850, 700)
-    assert offsets.estimate(on, 384) == (584, "same_route_delta")
-    assert offsets.estimate(off, 1088) == (320, "same_route_delta")
-
-
-def test_cross_route_does_not_transfer_positive_bias_either():
-    offsets = a.RouteCalibration()
-    offsets.add({a.DYNAMIC: True}, 700, 256)
-    assert offsets.estimate({a.DYNAMIC: False}, 144) == (144, "cross_route_direct")
-    offsets.add({a.DYNAMIC: False}, 512, None)
-    assert offsets.estimate({a.DYNAMIC: False}, 144) == (None, "missing_baseline")
-
-
-def test_reverted_dynamic_uses_static_anchor_and_preload(monkeypatch):
-    monkeypatch.setattr(a, "cv_variants", lambda: [{a.DYNAMIC: True}])
-    monkeypatch.setattr(a, "backend_variants", lambda: [{a.STAGES: 1, a.PRELOAD: True}])
-    base = a.Failure(200, 160, DMA, {a.DYNAMIC: False, a.STAGES: 1, a.PRELOAD: False})
-    [(request, direct, result)] = a.predict([base], lambda cv: a.LoweredLayout(DMA, False))
-    assert request[a.DYNAMIC] is True
-    assert (direct, result) == (128, 264)
 
 
 def test_cube_input_requires_exclusive_use_and_unplaced_storage():

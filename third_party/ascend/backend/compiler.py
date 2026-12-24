@@ -1234,6 +1234,15 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             print_cmd_list[1], print_cmd_list[-1] = _get_dump_paths(metadata["hash"], ttadapter_path, bin_path)
             print(f"[DEBUG] cmd_list: {shlex.join(print_cmd_list)}")
 
+        from .ub_capture import capture_command, collecting, extract_snapshot
+
+        capturing = (collecting.get() and _is_a5_target_arch(getattr(opt, "target_arch", ""))
+                     and not getattr(opt, "enable_tla_mode", False) and metadata.get("block_batching") is None)
+        capture_reason = "capture_disabled"
+        if capturing:
+            from .utils import _probe_bishengir_compile_help
+
+            cmd_list, capture_reason = capture_command(cmd_list, _probe_bishengir_compile_help())
         try:
             ret = _run_vendor_npubin(cmd_list, env, opt, metadata, tmpdir, bin_path, cv_resources=True)
         except subprocess.CalledProcessError as error:
@@ -1241,14 +1250,20 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             # exception in MLIRCompilationError and retains it as __cause__.
             from .ub_recovery import _overflow_evidence
 
+            snapshot = None
+            if capture_reason is None:
+                snapshot, capture_reason = extract_snapshot(error)
             if (_is_a5_target_arch(getattr(opt, "target_arch", "")) and not getattr(opt, "enable_tla_mode", False)
                     and (overflow := _overflow_evidence(error)) is not None):
-                error.ascend_ub_failure = (overflow, linalg, {
+                effective = {
                     key: metadata.get(key, getattr(opt, key, None))
                     for key in ("enable_dynamic_cv_pipeline", "enable_outer_main_loop", "buf_slot_num_of_veccore",
                                 "buf_slot_num_of_crosscore", "buf_slot_num_of_gm", "num_stages", "multibuffer",
                                 "multibuffer_mode", "enable_preload", "vf_fusion_mode")
-                })
+                }
+                if effective["vf_fusion_mode"] is None:
+                    effective["vf_fusion_mode"] = getattr(opt, "vf_fusion_mode", None)
+                error.ascend_ub_failure = (overflow, linalg, effective, snapshot, capture_reason, opt.target_arch)
             raise
         if isinstance(ret, BatchDecline):
             return ret

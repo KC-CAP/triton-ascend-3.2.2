@@ -61,6 +61,7 @@ from .dsl_analysis.vv_parser_options import (resolve_vv_parser_v2_enabled, resol
 from .utils import get_byte_per_numel, is_valid_axis_name, valid_axis_names
 from .ubtuner import UBTuner, get_origin_fn
 from .vector_axes import VectorAxes
+from ..ub_capture import capture_original, collecting
 from .ub_rescue import NoCompiledConfigs, launch_options, overflow_record, rescue
 
 # Import CV autotune components
@@ -2271,7 +2272,10 @@ class AutoTilingTuner(Autotuner):
         key = self.generate_key_and_configs(*args, **kwargs)
         self._ub_failures = {}
         try:
-            return self._tune_and_launch(key, *args, **kwargs)
+            capture = key not in self.cache and self._a5_adapter_rescue and (
+                self.costmodel_options or {}).get("enable_ub", True)
+            with capture_original(capture):
+                return self._tune_and_launch(key, *args, **kwargs)
         except Exception:
             if not self._ub_failures or not all(self._ub_failures.values()):
                 raise
@@ -2284,7 +2288,7 @@ class AutoTilingTuner(Autotuner):
             winner = builtins.min(timings, key=timings.get)
             winner._ascend_ub_rescued = True
             if knobs.autotuning.print:
-                print(f"A5 TTAdapter UB rescue {dict(self.ub_rescue_stats)}, best config {winner}")
+                print(f"A5 dual-IR UB rescue {dict(self.ub_rescue_stats)}, best config {winner}")
             self.pre_hook({**self.nargs, **launch_options(kwargs, self.arg_names), **winner.all_kwargs()},
                           reset_only=True)
             self.cache[key] = winner
@@ -2610,7 +2614,8 @@ class AutoTilingTuner(Autotuner):
             failed_submission = None
             try:
                 with (
-                        ThreadPoolExecutor(max_workers=max_workers) as executor,
+                        ThreadPoolExecutor(max_workers=max_workers, initializer=collecting.set,
+                                           initargs=(collecting.get(),)) as executor,
                         triton.AsyncCompileMode(executor) as mode,
                 ):
                     for config, fn in kernels_call.items():
