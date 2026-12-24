@@ -133,6 +133,7 @@ def plan_lite(
     multibuffer_num: int,
     ub_capacity_bytes: int,
     entry_graph_complete: bool,
+    project_lifetimes: bool = False,
 ) -> PlanLiteResult:
     """Run the guarded subset of PlanMemory needed by the cost model."""
 
@@ -152,7 +153,9 @@ def plan_lite(
         no_reuse_required = offset + entry.size_bytes
     live_lower_bound = _live_lower_bound(expanded)
 
-    if no_reuse_required <= ub_capacity_bytes:
+    # A projected subset can fit sequentially even though the source graph
+    # needed placement. Only estimates can opt into preserving that strategy.
+    if no_reuse_required <= ub_capacity_bytes and (entry_graph_complete or not project_lifetimes):
         return PlanLiteResult(
             status="exact_no_reuse" if entry_graph_complete else "partial_no_reuse_estimate",
             no_reuse_required_bytes=no_reuse_required,
@@ -191,6 +194,8 @@ def plan_lite(
         ),
     ]
     attempts = [_place_entries(ordering) for ordering in orderings]
+    if project_lifetimes and not entry_graph_complete:
+        attempts.append((no_reuse_required, tuple(sequential)))
     peak, placements = min(attempts, key=lambda item: item[0])
     if entry_graph_complete and peak <= ub_capacity_bytes:
         return PlanLiteResult(

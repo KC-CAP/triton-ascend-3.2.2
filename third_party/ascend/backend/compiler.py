@@ -1271,10 +1271,10 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             metadata["proton_metadata"] = json.loads(proton_metadata_path.read_text(encoding="utf-8"))
 
         stdout_str = ret.stdout.decode('utf-8') if ret.stdout else ''
-        match = re.search(r'UB\s+size\s*=\s*(\d+)\s*bits', stdout_str)
-        if match:
-            # get the ub bits of triton kernel from bisheng for inductor autotune using
-            metadata["required_ub_bits"] = int(match.group(1))
+        from .ub_recovery import allocated_ub_bits
+        required_bits = allocated_ub_bits(stdout_str)
+        if required_bits is not None:
+            metadata["required_ub_bits"] = required_bits
 
         if not Path(bin_path).exists():
             error_msg = ret.stderr.decode('utf-8') if ret.stderr else ''

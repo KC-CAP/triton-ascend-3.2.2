@@ -88,7 +88,7 @@ def _union(left, right):
 
 _SSA = re.compile(r"%[\w.$-]+(?:#\d+)?")
 _DEF = re.compile(r"^\s*(%[\w.$-]+)\s*=\s*([\w.]+)")
-_SHAPE = re.compile(r"(?:memref|tensor)<((?:(?:\d+|\?)x)+)(bf16|[sui]*i\d+|f\d+)(?=[,>])")
+_SHAPE = re.compile(r"(?:memref|tensor)<((?:(?:\d+|\?)x)+)(bf16|[sui]*i\d+|f8E4M3FN|f8E5M2|f\d+)(?=[,>])")
 _VIEW = ("memref.cast", "memref.subview", "memref.reinterpret_cast", "memref.memory_space_cast",
          "memref.collapse_shape", "memref.expand_shape", "bufferization.to_tensor", "bufferization.to_memref",
          "tensor.cast", "tensor.expand_shape", "tensor.collapse_shape", "tensor.extract_slice")

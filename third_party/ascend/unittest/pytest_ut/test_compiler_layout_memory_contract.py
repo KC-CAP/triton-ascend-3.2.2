@@ -1330,9 +1330,11 @@ def test_adapter_failure_evidence_is_bound_to_vendor_diagnostic(compiler_module,
                                      failure=failure)
     assert raised.value is failure
     if confirmed:
-        overflow, ir, options = failure.ascend_ub_failure
+        overflow, ir, options, snapshot, capture_reason, target = failure.ascend_ub_failure
         assert overflow == (395904, 253952)
         assert ir == "module {}" and options["vf_fusion_mode"] == "ub-aware-op"
+        assert snapshot is None and capture_reason == "capture_disabled"
+        assert target == "Ascend950PR"
     else:
         assert not hasattr(failure, "ascend_ub_failure")
 

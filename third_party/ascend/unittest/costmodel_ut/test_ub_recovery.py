@@ -21,6 +21,15 @@ VENDOR_FALLBACK = (b"[NOTE] Due to Ub overflow, automatically set enable-code-mo
                    b"set enable-auto-multi-buffer to false; compilation then succeeded.\n")
 
 
+def test_allocated_ub_bits_uses_largest_scope_not_first_or_sum():
+    first = "[AscendNPU IR] Allocated UB size = 196608 bits\n"
+    second = "[AscendNPU IR] Allocated UB size = 418048 bits\n"
+    for report in (first + second, second + first, first + second + first):
+        assert recovery.allocated_ub_bits("Available UB size = 2031616 bits\n" + report) == 418048
+    assert recovery.allocated_ub_bits("UB size=0 bits") == 0
+    assert recovery.allocated_ub_bits(OVERFLOW.decode()) is None
+
+
 def test_preserve_explicit_options_and_only_enable_a2_recovery():
     assert a2_ub_recovery_options("Ascend910B2", {}) == ("enable_ubuf_saving", "multibuffer")
     assert a2_ub_recovery_options("Ascend910B2", {"num_stages": 2}) == ("enable_ubuf_saving", )

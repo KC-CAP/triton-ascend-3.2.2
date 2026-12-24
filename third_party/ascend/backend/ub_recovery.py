@@ -22,6 +22,16 @@ _VENDOR_SUCCESS = re.compile(r"^\[NOTE\] (?:Due to [^,\n]+, )?automatically (.*)
 _VENDOR_CHANGE = re.compile(r"set ([\w-]+) to (true|false)(?: \(due to [^)]+\))?", re.I)
 
 
+def allocated_ub_bits(stdout):
+    """Return the largest per-core PlanMemory allocation, in bits."""
+    sizes = re.findall(r"\bAllocated\s+UB\s+size\s*=\s*(\d+)\s*bits\b", stdout)
+    if sizes:
+        return max(map(int, sizes))
+    # Older compilers report the same field without the Allocated prefix.
+    match = re.search(r"\bUB\s+size\s*=\s*(\d+)\s*bits\b", stdout)
+    return int(match[1]) if match else None
+
+
 def a2_ub_recovery_options(arch, explicit_options):
     """Limit post-failure compiler retries to the legacy recovery path."""
     if not arch.lower().startswith("ascend910b"):

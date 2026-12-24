@@ -123,7 +123,7 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
             peak, reason = None, "missing_or_conflicting_capacity"
         if reason == "verified_static_revert":
             summary["verified_reverts"] += 1
-        if reason == "alternate_cv_projection":
+        if reason in ("alternate_cv_projection", "subblock_row_projection"):
             summary["alternate_predictions"] += 1
         config = _candidate(base, values)
         summary["candidates"] += 1
@@ -141,6 +141,7 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
             candidates.append(config)
         results[config] = {
             "cv_key": cv,
+            "subblock_binding": getattr(prediction, "binding", "unknown"),
             "candidate_id": (group_id, request_id),
             "baseline_id": (group_id, prediction.source) if prediction and prediction.source is not None else None,
             "reason": reason,

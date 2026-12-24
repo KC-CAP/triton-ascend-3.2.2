@@ -77,6 +77,7 @@ def freeze(manifest, requests, output, trace=False):
             raise ValueError("invalid or duplicate request ID")
         result = model.forecast(row["options"], explain=trace)
         rows[key] = dict(options=row["options"], predicted_B=result.peak, reason=result.reason,
+                         subblock_binding=result.binding,
                          predicted_over=None if result.peak is None else result.peak > record.capacity)
         if trace:
             traces[key] = asdict(result)["trace"]
@@ -136,7 +137,7 @@ def evaluate(output, truth, digest):
         details.append(
             dict(id=key, options=json.dumps(row["options"], sort_keys=True), status=status, eligible=eligible,
                  capacity_B=doc["capacity_B"], predicted_B=row["predicted_B"], predicted_over=row["predicted_over"],
-                 actual_or_required_B=actual, signed_B=signed,
+                 actual_or_required_B=actual, signed_B=signed, subblock_binding=row.get("subblock_binding", "unknown"),
                  APE_pct=100 * abs(signed) / actual if actual and signed is not None else None, reason=row["reason"],
                  fallback=t["fallback"], effective_ok=t["effective_ok"]))
     with (output / "comparison.csv").open("x", encoding="utf-8-sig", newline="") as f:
