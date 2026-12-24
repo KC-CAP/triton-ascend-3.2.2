@@ -1233,8 +1233,8 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
 
         phase = getattr(opt, "ascend_ub_trial", None)
         capture_reason = "capture_disabled"
-        if phase and not getattr(opt, "enable_tla_mode", False) and (
-                phase == "expanded" or metadata.get("block_batching") is None):
+        if phase and not getattr(opt, "enable_tla_mode", False) and (phase == "expanded"
+                                                                     or metadata.get("block_batching") is None):
             from .utils import _probe_bishengir_compile_help
 
             cmd_list, capture_reason = capture_command(cmd_list, _probe_bishengir_compile_help(), phase=phase)

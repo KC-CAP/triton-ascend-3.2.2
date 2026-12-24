@@ -118,10 +118,10 @@ def _load_tuner(monkeypatch, config_count, failure):
     async_triton = SimpleNamespace(
         AsyncCompileMode=lambda _: nullcontext(SimpleNamespace(raw_futures=[], future_kernels={})))
     ns = dict(
-        vars(rescue_module), trial_scope=trial_scope, trial_phase=trial_phase, builtins=builtins, time=time,
-        math=math, functools=functools, ThreadPoolExecutor=ThreadPoolExecutor, triton=async_triton,
-        nullcontext=nullcontext, _remove_deprecated_npu_options=dict,
-        knobs=SimpleNamespace(autotuning=SimpleNamespace(print=False), ascend=SimpleNamespace(bench_method="cpu")))
+        vars(rescue_module), trial_scope=trial_scope, trial_phase=trial_phase, builtins=builtins, time=time, math=math,
+        functools=functools, ThreadPoolExecutor=ThreadPoolExecutor, triton=async_triton, nullcontext=nullcontext,
+        _remove_deprecated_npu_options=dict, knobs=SimpleNamespace(autotuning=SimpleNamespace(print=False),
+                                                                   ascend=SimpleNamespace(bench_method="cpu")))
     common = ROOT / "python/triton/runtime/autotuner.py"
     config = next(x for x in ast.parse(common.read_text()).body if getattr(x, "name", "") == "Config")
     exec(compile(ast.Module(body=[config], type_ignores=[]), str(common), "exec"), ns)  # noqa: S102
@@ -385,8 +385,8 @@ def test_expanded_failure_dropped_before_bench_and_winner_restores_fallback(monk
     tuner.compile_parallel = parallel
     tuner.costmodel_options = {"enable_perf": False}
     original = tuner.fn.run
-    rows = [({model.STAGES: 1, model.PRELOAD: False, model.DYNAMIC: False, model.VF: vf},
-             SimpleNamespace(peak=128, reason="test", source=0)) for vf in ("all-op", "ub-aware-op")]
+    rows = [({model.STAGES: 1, model.PRELOAD: False, model.DYNAMIC: False, model.VF:
+              vf}, SimpleNamespace(peak=128, reason="test", source=0)) for vf in ("all-op", "ub-aware-op")]
     monkeypatch.setattr(model, "predict", lambda *args, **kwargs: iter(rows))
     calls, measured = [], []
 
@@ -464,8 +464,9 @@ def test_one_original_success_prevents_expansion(monkeypatch):
 def test_unknown_and_overflow_are_never_bench_fallback(monkeypatch):
     tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
     tuner.costmodel_options = {"top_k": 0.5}
-    rows = [({model.STAGES: 1, model.PRELOAD: False, model.DYNAMIC: False, model.VF: str(i)},
-             SimpleNamespace(peak=size, reason="test", source=0)) for i, size in enumerate((257, None, 256, 128))]
+    rows = [({model.STAGES: 1, model.PRELOAD: False, model.DYNAMIC: False, model.VF:
+              str(i)}, SimpleNamespace(peak=size, reason="test", source=0))
+            for i, size in enumerate((257, None, 256, 128))]
     monkeypatch.setattr(model, "predict", lambda *args, **kwargs: iter(rows))
     mod = sys.modules["triton.backends.ascend.runtime.costmodel_runtime"]
     mod.select_costmodel_configs = lambda configs, *_: (configs[:1], configs[1:])

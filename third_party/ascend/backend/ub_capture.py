@@ -33,8 +33,9 @@ def capture_command(cmd, help_text, *, phase="original"):
     elif phase == "expanded":
         raise RuntimeError("A5 UB rescue requires --enable-tuning-mode to benchmark exact candidates")
     elif triton_compile:
-        warnings.warn("A5 compiler does not advertise --enable-tuning-mode. "
-                      "Original UB overflow may be hidden by vendor fallback.", RuntimeWarning)
+        warnings.warn(
+            "A5 compiler does not advertise --enable-tuning-mode. "
+            "Original UB overflow may be hidden by vendor fallback.", RuntimeWarning)
     if phase == "expanded":
         return cmd, "expanded_trial"
     if any(arg.startswith("--mlir-print-ir-") for arg in cmd):

@@ -2620,7 +2620,7 @@ class AutoTilingTuner(Autotuner):
             try:
                 with (
                         ThreadPoolExecutor(max_workers=max_workers, initializer=trial_phase.set,
-                                           initargs=(trial_phase.get(),)) as executor,
+                                           initargs=(trial_phase.get(), )) as executor,
                         triton.AsyncCompileMode(executor) as mode,
                 ):
                     for config, fn in kernels_call.items():
