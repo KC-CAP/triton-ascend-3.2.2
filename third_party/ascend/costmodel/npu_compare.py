@@ -26,6 +26,37 @@ def parse_plan_memory_peak(log):
     return int(peaks[0]) // 8
 
 
+def plan_memory_ub_address_span(report):
+    """Return the UB address span covered by the successful MemoryDisplay records.
+
+    Vendor offsets are bytes and extents are bits. The span describes the
+    reported placements and may omit reserved space or trailing padding.
+    A successful planning record can precede a later compiler rejection.
+    """
+    if not isinstance(report, dict) or not isinstance(records := report.get("Record"), list):
+        return None
+    end = None
+    for record in records:
+        if not isinstance(record, dict):
+            return None
+        if record.get("scope") != "ub":
+            continue
+        buffers = record.get("memory_info_array")
+        if record.get("status") != "success" or not isinstance(buffers, list) or not buffers:
+            return None
+        for buffer in buffers:
+            if not isinstance(buffer, dict):
+                return None
+            offsets, extent = buffer.get("offset"), buffer.get("extent")
+            if (not isinstance(offsets, list) or not offsets
+                    or any(type(offset) is not int or offset < 0 for offset in offsets) or type(extent) is not int
+                    or extent <= 0):
+                return None
+            buffer_end = max(offsets) + (extent + 7) // 8
+            end = buffer_end if end is None else max(end, buffer_end)
+    return end
+
+
 def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as output:
@@ -181,6 +212,8 @@ def collect(manifest, manifest_path, adapter_spec, output_dir, rounds, warmup, a
             name = point.pop("profiler_name", None)
             if point["compile_status"] not in COMPILE_STATUSES:
                 raise ValueError("adapter returned an unrecognized compile_status")
+            if "plan_memory_display" in point:
+                point["ub_address_span_bytes"] = plan_memory_ub_address_span(point.pop("plan_memory_display"))
         except Exception as error:
             rows[key] = {"compile_status": "failed", "adapter_error": str(error)}
             continue
@@ -400,7 +433,7 @@ def evaluate_joint_budget(budget, baseline, anchor, ranked, policy, predictions,
             search_outcome(performance_only, observed, oracle_us, observed.get(baseline), policy["tolerance_pct"]),
         })
     return {
-        "ub_budget_bytes":
+        "comparison_limit_bytes":
         budget,
         "points":
         points,

@@ -21,6 +21,15 @@ VENDOR_FALLBACK = (b"[NOTE] Due to Ub overflow, automatically set enable-code-mo
                    b"set enable-auto-multi-buffer to false; compilation then succeeded.\n")
 
 
+def test_allocated_ub_bits_uses_largest_scope_not_first_or_sum():
+    first = "[AscendNPU IR] Allocated UB size = 196608 bits\n"
+    second = "[AscendNPU IR] Allocated UB size = 418048 bits\n"
+    for report in (first + second, second + first, first + second + first):
+        assert recovery.allocated_ub_bits("Available UB size = 2031616 bits\n" + report) == 418048
+    assert recovery.allocated_ub_bits("UB size=0 bits") == 0
+    assert recovery.allocated_ub_bits(OVERFLOW.decode()) is None
+
+
 def test_preserve_explicit_options_and_only_enable_a2_recovery():
     assert a2_ub_recovery_options("Ascend910B2", {}) == ("enable_ubuf_saving", "multibuffer")
     assert a2_ub_recovery_options("Ascend910B2", {"num_stages": 2}) == ("enable_ubuf_saving", )
@@ -40,6 +49,23 @@ def test_overflow_requires_matching_final_error_and_reports_bytes():
     assert parse_ub_overflow(OVERFLOW + b"\n[ERROR] Failed to run BiShengIR pipeline") == (272384, 196608)
     assert parse_ub_overflow(b"error: ub overflow, requires 1572865 bits while 1572864 bits available!") == (196609,
                                                                                                              196608)
+
+
+def test_regbase_pipeline_summaries_require_a_concrete_ub_error():
+    header = 'loc("<kernel.ttadapter.mlir">:2:1): error: Failed to run buildFinalHIVMPipelines pipeline'
+    footer = "[ERROR] Failed to run BiShengIR regbase pipeline"
+    assert parse_ub_overflow(f"{header}\n{footer}") is None
+    for bits, required in ((3167232, 395904), (2111488, 263936)):
+        message = (f'loc("<kernel.ttadapter.mlir">:3:3): error: ub overflow, requires {bits} bits '
+                   'while 2031616 bits available! (possible reason: tiling basic block is too large or block '
+                   'number is more than what user expect due to multi-buffer feature is enabled and some ops '
+                   'need extra local buffer.)')
+        text = f"{header}\n{message}\n{footer}"
+        assert parse_ub_overflow(text) == (required, 253952)
+        assert parse_ub_overflow(text + "\nerror: unrelated lowering failure") is None
+        assert parse_ub_overflow(text + " due to invalid input") is None
+        assert parse_ub_overflow(text.replace("regbase", "unknown")) is None
+        assert parse_ub_overflow(text.replace("2031616", "0")) is None
 
 
 def test_retry_only_after_overflow_and_preserve_output_identity(tmp_path):

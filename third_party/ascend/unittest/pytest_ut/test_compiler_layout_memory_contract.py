@@ -577,8 +577,7 @@ def _run_linalg_to_npubin(compiler, monkeypatch, function_name, has_blacklist_op
     result = getattr(compiler, function_name)(
         "module {}",
         {},
-        SimpleNamespace(debug=False, target_arch="Ascend950PR", is_pure_simt=False, autotune_ub_budget_bytes=None,
-                        **options),
+        SimpleNamespace(debug=False, target_arch="Ascend950PR", is_pure_simt=False, **options),
     )
     assert result == b"npubin"
     assert len(commands) == 1
@@ -1097,7 +1096,6 @@ def test_ttir_to_linalg_merge_concat_load_buffer_is_a5_only(
         compile_mode="simd",
         target_arch=arch or "Ascend910B1",
         enable_tla_mode=False,
-        autotune_ub_budget_bytes=None,
     )
 
     assert compiler_module.ttir_to_linalg(_FakeModule(events), metadata, options) == "module {}"
@@ -1170,7 +1168,6 @@ def test_ttir_to_linalg_dynamic_cv_pipeline_is_a5_only(
         compile_mode="simd",
         target_arch=arch,
         enable_tla_mode=False,
-        autotune_ub_budget_bytes=None,
     )
 
     assert compiler_module.ttir_to_linalg(_FakeModule(events), metadata, options) == "module {}"
@@ -1205,29 +1202,6 @@ def test_a2_ub_recovery_preserves_option_provenance_across_compiler_round_trip(c
     assert explicit.a2_ub_recovery_options == restored.a2_ub_recovery_options == ("enable_ubuf_saving", )
     assert explicit.hash() != default.hash()
     assert explicit.hash() == restored.hash()
-
-
-def test_target_ub_probe_observes_vendor_result_on_compiler_failure(compiler_module, monkeypatch, tmp_path):
-    from triton.backends.ascend import utils
-    from triton.backends.ascend.ub_probe import capture_ub_probe
-
-    compiler = compiler_module
-    options = _parse_options(compiler, "Ascend910B4", {"num_stages": 2})
-    command = ["/tool/bishengir-compile", "kernel.mlir", "-o", "kernel"]
-    monkeypatch.setattr(utils, "_probe_bishengir_compile_help", lambda: "--mlir-print-ir-before=<pass>", raising=False)
-    calls = []
-
-    def run(argv, **kwargs):
-        calls.append(argv)
-        raise compiler.subprocess.CalledProcessError(1, argv, stderr=b"native UB diagnostics")
-
-    monkeypatch.setattr(compiler.subprocess, "run", run)
-    with capture_ub_probe() as evidence, pytest.raises(compiler.subprocess.CalledProcessError):
-        compiler._run_vendor_npubin(command, {}, options, {}, tmp_path, tmp_path / "kernel.o", cv_resources=True)
-
-    assert len(calls) == 1 and "--mlir-print-ir-before=hivm-plan-memory" in calls[0]
-    assert evidence["result"].stderr == b"native UB diagnostics"
-    assert command == ["/tool/bishengir-compile", "kernel.mlir", "-o", "kernel"]
 
 
 @pytest.mark.parametrize("exact_ub_config", [False, True])
@@ -1302,7 +1276,7 @@ def test_multibuffer_legacy_options_are_preserved_without_ta_warnings(compiler_m
 
 
 def _capture_multibuffer_command(compiler, monkeypatch, is_a5, requested, derived=None, target_object_arch=None,
-                                 metadata_arch_entry=None):
+                                 metadata_arch_entry=None, failure=None):
     options = _parse_options(compiler, "Ascend950PR" if is_a5 else "Ascend910B4", requested)
     metadata = dict(options.__dict__, target=SimpleNamespace(arch=target_object_arch or options.target_arch),
                     hash="layout-memory-contract-test", mix_mode="mix", bitcodes=None, auto_blockify_enabled=False)
@@ -1330,6 +1304,8 @@ def _capture_multibuffer_command(compiler, monkeypatch, is_a5, requested, derive
 
     def capture(command, **_kwargs):
         commands.append(command)
+        if failure is not None:
+            raise failure
         raise CommandCaptured
 
     monkeypatch.setattr(compiler.subprocess, "run", capture)
@@ -1339,6 +1315,28 @@ def _capture_multibuffer_command(compiler, monkeypatch, is_a5, requested, derive
         compile_fn("module {}", metadata, options)
     assert len(commands) == 1
     return commands[0]
+
+
+@pytest.mark.parametrize("confirmed", (True, False))
+def test_adapter_failure_evidence_is_bound_to_vendor_diagnostic(compiler_module, monkeypatch, confirmed):
+    import subprocess
+
+    diagnostic = b'loc("k.mlir":3:3): error: ub overflow, requires 3167232 bits while 2031616 bits available!'
+    if not confirmed:
+        diagnostic += b"\nerror: verification failed"
+    failure = subprocess.CalledProcessError(1, ["fake"], stderr=diagnostic)
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        _capture_multibuffer_command(compiler_module, monkeypatch, True, {"vf_fusion_mode": "ub-aware-op"},
+                                     failure=failure)
+    assert raised.value is failure
+    if confirmed:
+        overflow, ir, options, snapshot, capture_reason, target = failure.ascend_ub_failure
+        assert overflow == (395904, 253952)
+        assert ir == "module {}" and options["vf_fusion_mode"] == "ub-aware-op"
+        assert snapshot is None and capture_reason == "capture_disabled"
+        assert target == "Ascend950PR"
+    else:
+        assert not hasattr(failure, "ascend_ub_failure")
 
 
 @pytest.mark.parametrize("metadata_arch_key", ("target_arch", "arch"))

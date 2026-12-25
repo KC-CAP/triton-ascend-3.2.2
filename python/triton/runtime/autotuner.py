@@ -5,7 +5,6 @@ import time
 import inspect
 import hashlib
 import json
-import math
 from collections.abc import Mapping
 from functools import cached_property
 from typing import Dict, Tuple, List, Optional
@@ -82,7 +81,6 @@ class Autotuner(KernelInterface):
         self.configs_top_k = 1.0
         self.early_config_prune = None
         self.costmodel_options = None
-        self._costmodel_fallback_configs = []
         if prune_configs_by:
             self.perf_model = prune_configs_by.get("perf_model", self.perf_model)
             self.configs_top_k = prune_configs_by.get("top_k", self.configs_top_k)
@@ -100,28 +98,11 @@ class Autotuner(KernelInterface):
                 for name in switches & policy.keys():
                     if type(policy[name]) is not bool:
                         raise TypeError(f"costmodel {name} must be a boolean")
-                if self.perf_model is not None and policy.get("enable_perf", True):
-                    raise ValueError("costmodel performance scoring and perf_model are mutually exclusive")
-                if not policy.get("enable_ub", True) and "ub_budget_bytes" in policy:
-                    raise ValueError("costmodel ub_budget_bytes requires enable_ub=True")
-                ub_options = {"ub_margin_bytes", "vf_merge_level"}
-                if unknown := set(policy) - {"top_k", "hardware_config", "ub_budget_bytes"} - ub_options - switches:
+                if unknown := set(policy) - {"top_k", "hardware_config"} - switches:
                     raise ValueError(f"unknown costmodel options: {', '.join(sorted(unknown))}")
-                top_k = policy.get("top_k", 0.25)
+                top_k = policy.get("top_k", 1.0)
                 if not ((type(top_k) is int and top_k > 0) or (type(top_k) is float and 0 < top_k <= 1)):
                     raise ValueError("costmodel top_k must be a positive integer or a ratio in (0, 1]")
-                if "ub_budget_bytes" in policy:
-                    budget = policy["ub_budget_bytes"]
-                    margin = policy.get("ub_margin_bytes", 0)
-                    if type(budget) is not int or budget <= 0:
-                        raise ValueError("costmodel ub_budget_bytes must be a positive integer")
-                    if type(margin) is not int or margin < 0:
-                        raise ValueError("costmodel ub_margin_bytes must be a nonnegative integer")
-                    if "vf_merge_level" in policy and (type(policy["vf_merge_level"]) is not int
-                                                       or policy["vf_merge_level"] != 0):
-                        raise ValueError("costmodel vf_merge_level must be 0 when specified")
-                elif ub_options & policy.keys():
-                    raise ValueError("costmodel ub_margin_bytes and vf_merge_level require ub_budget_bytes")
                 self.costmodel_options = {**policy, "top_k": top_k}
 
         self.fn = fn
@@ -227,8 +208,6 @@ class Autotuner(KernelInterface):
             str(sorted(env_vars.items())),
             str(tuning_key),
         ] + [str(c) for c in configs]
-        if self._costmodel_fallback_configs:
-            cache_key.extend(["costmodel-fallback", *(str(c) for c in self._costmodel_fallback_configs)])
         cache_key = hashlib.sha256("-".join(cache_key).encode("utf-8")).hexdigest()
         cache = get_cache_manager(cache_key)
         file_name = f"{fn.__name__[:150]}.autotune.json"
@@ -252,8 +231,6 @@ class Autotuner(KernelInterface):
         return False
 
     def run(self, *args, **kwargs):
-        if "ub_budget_bytes" in (self.costmodel_options or {}):
-            raise ValueError("costmodel ub_budget_bytes requires the Ascend A5 autotuner")
         self.nargs = dict(zip(self.arg_names, args))
         used_cached_result = True
         if len(self.configs) > 1:
@@ -270,10 +247,7 @@ class Autotuner(KernelInterface):
 
                 def benchmark():
                     bench_start = time.time()
-                    timings = self._benchmark_with_costmodel_fallback(
-                        pruned_configs, lambda candidates:
-                        {config: self._bench(*args, config=config, **kwargs)
-                         for config in candidates})
+                    timings = {config: self._bench(*args, config=config, **kwargs) for config in pruned_configs}
                     bench_end = time.time()
                     self.bench_time = bench_end - bench_start
                     self.cache[key] = builtins.min(timings, key=timings.get)
@@ -305,7 +279,6 @@ class Autotuner(KernelInterface):
         return ret
 
     def _early_prune_configs(self, kwargs):
-        self._costmodel_fallback_configs = []
         pruned_configs = self.configs
         if self.early_config_prune:
             pruned_configs = self.early_config_prune(self.configs, self.nargs, **kwargs)
@@ -314,16 +287,11 @@ class Autotuner(KernelInterface):
                     "No valid autotuner configs after pruning. `early_config_prune` should return at least one config.")
         return pruned_configs
 
-    def _prune_by_perf_model(self, pruned_configs, kwargs, *, expanded=False):
+    def _prune_by_perf_model(self, pruned_configs, kwargs):
         if self.perf_model:
             top_k = self.configs_top_k
             if isinstance(top_k, float) and top_k <= 1.0:
-                policy = self.costmodel_options
-                if expanded or (policy and policy.get("enable_ub", True)):
-                    # Use the actual callback input after compiler option expansion or UB filtering.
-                    top_k = math.ceil(len(pruned_configs) * top_k)
-                else:
-                    top_k = int(len(self.configs) * top_k)
+                top_k = int(len(self.configs) * top_k)
             elif not isinstance(top_k, int):
                 # Slice index must be an integer
                 raise TypeError("Error while pruning configs, top_k must be either 1) a float <= 1.0 or 2) an int")
@@ -340,68 +308,10 @@ class Autotuner(KernelInterface):
                 pruned_configs = sorted(est_timing.keys(), key=lambda x: est_timing[x])[:top_k]
         return pruned_configs
 
-    def _apply_costmodel(self, configs, kwargs, policy):
-        if policy is None or self.user_defined_pre_hook:
-            return configs
-        if not policy.get("enable_ub", True) and not policy.get("enable_perf", True):
-            return configs
-        from triton.compiler.compiler import make_backend
-        import warnings
-
-        try:
-            backend = make_backend(driver.active.get_current_target())
-            if not (prune := getattr(backend, "prune_configs_by_costmodel", None)):
-                return configs
-            primary, self._costmodel_fallback_configs = prune(self.fn, configs, self.nargs, kwargs, policy)
-        except Exception as error:
-            warnings.warn(f"Costmodel pruning failed: {error}. Benchmarking all remaining configurations.",
-                          RuntimeWarning, stacklevel=2)
-            return configs
-        if not primary and not self._costmodel_fallback_configs:
-            raise AutotunerError(f"UB model rejected all {len(configs)} configurations (overflow or unknown risk). "
-                                 "Try smaller tiles or set enable_ub=False to inspect the full search.")
-        return primary
-
     def prune_configs(self, kwargs: Dict) -> List[Config]:
-        configs = self._early_prune_configs(kwargs)
-        configs = self._apply_costmodel(configs, kwargs, self.costmodel_options)
-        return self._prune_by_perf_model(configs, kwargs)
-
-    def _benchmark_with_costmodel_fallback(self, primary, benchmark):
-        fallback = getattr(self, "_costmodel_fallback_configs", ())
-        budget = (getattr(self, "costmodel_options", None) or {}).get("ub_budget_bytes")
-        if not fallback and budget is None:
-            return benchmark(primary)
-
-        def finite_timings(timings):
-            valid = {}
-            for config, timing in timings.items():
-                value = (timing[0] if timing else None) if isinstance(timing, (tuple, list)) else timing
-                if isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
-                    valid[config] = timing
-            return valid
-
-        timings = {}
-        if primary:
-            try:
-                timings = finite_timings(benchmark(primary))
-            except RuntimeError:
-                if not fallback:
-                    raise
-        if timings:
-            return timings
-        if fallback:
-            timings = finite_timings(benchmark(fallback))
-        if not timings:
-            if budget is not None:
-                raise AutotunerError(f"No configuration verified within the {budget}-byte UB budget produced a finite "
-                                     "benchmark result")
-            raise AutotunerError("No finite benchmark results from costmodel candidates or fallback configurations")
-        return timings
+        return self._prune_by_perf_model(self._early_prune_configs(kwargs), kwargs)
 
     def warmup(self, *args, **kwargs):
-        if "ub_budget_bytes" in (self.costmodel_options or {}):
-            raise ValueError("costmodel ub_budget_bytes requires the Ascend A5 autotuner")
         self.nargs = dict(zip(self.arg_names, args))
         ret = []
         for autotune_config in self.prune_configs(kwargs):

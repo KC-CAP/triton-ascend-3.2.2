@@ -1,6 +1,9 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from third_party.ascend.costmodel.npu_compare import compare, parse_plan_memory_peak
+from third_party.ascend.costmodel.npu_compare import collect, compare, parse_plan_memory_peak, plan_memory_ub_address_span
 
 
 def sample():
@@ -57,6 +60,23 @@ def joint_sample():
 
 
 class NpuComparisonTest(unittest.TestCase):
+
+    def test_ub_address_span_uses_bytes_for_offsets_and_bits_for_extents(self):
+        report = {
+            "Record": [
+                {
+                    "scope": "ub", "status": "success", "memory_info_array": [{"offset": [32, 64], "extent": 136},
+                                                                              {"offset": [0], "extent": 256}]
+                },
+                {"scope": "cbuf", "status": "success", "memory_info_array": [{"offset": [0], "extent": 12000}]},
+            ]
+        }
+        self.assertEqual(plan_memory_ub_address_span(report), 81)
+        report["Record"][0]["status"] = "fail"
+        self.assertIsNone(plan_memory_ub_address_span(report))
+        report["Record"][0]["status"] = "success"
+        report["Record"][0]["memory_info_array"][0]["offset"] = []
+        self.assertIsNone(plan_memory_ub_address_span(report))
 
     def test_reports_paired_deltas_and_gain_error(self):
         result = compare(*sample())
@@ -165,6 +185,25 @@ class NpuComparisonTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_plan_memory_peak("[AscendNPU IR] Allocated UB size = 8192 bits\n"
                                    "[AscendNPU IR] Allocated UB size = 8192 bits")
+
+    def test_collect_records_memory_display_as_an_address_span(self):
+        manifest, _, _ = sample()
+
+        def prepare(*args):
+            return {
+                "compile_status": "ub_overflow", "plan_memory_display": {
+                    "Record":
+                    [{"scope": "ub", "status": "success", "memory_info_array": [{"offset": [32], "extent": 72}]}]
+                }
+            }
+
+        with TemporaryDirectory() as directory, patch(
+                "third_party.ascend.costmodel.npu_compare.importlib.import_module") as module:
+            module.return_value.prepare = prepare
+            root = Path(directory)
+            point = collect(manifest, root / "manifest.json", "adapter:prepare", root / "output", 1, 1, 1,
+                            ["base"])["rows"]["base"]
+        self.assertEqual(point, {"compile_status": "ub_overflow", "ub_address_span_bytes": 41})
 
     def test_joint_replay_filters_before_top_k_and_tracks_budget_specific_oracles(self):
         small, large = compare(*joint_sample())["joint_ranking"]["ub_budgets"]

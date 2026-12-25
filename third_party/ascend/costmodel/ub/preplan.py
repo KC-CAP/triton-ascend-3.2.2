@@ -3,24 +3,22 @@
 import math
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from .memory_planner import plan_lite
 from .model_types import LifeInterval, MemoryEntry, UnsupportedModelError
 from .stages.build_ir_graph import DEFINITION_RE, SSA_TOKEN_RE, _strip_strings
 
 _TARGET = re.compile(r'hacc\.target\s*=\s*#hacc\.target<"([^"\n]+)">')
 _SPEC = re.compile(r'#dlti\.dl_entry<"(UB_SIZE|UB_ALIGN_SIZE)",\s*(\d+)\s*:\s*i\d+>')
-_FUNCTION = re.compile(r"^\s*func\.func\s+(?:private\s+)?@", re.MULTILINE)
+_FUNCTION = re.compile(r"^\s*func\.func\s+(?:(?:public|private|nested)\s+)?@", re.MULTILINE)
 _UB = "#hivm.address_space<ub>"
-_STATIC_UB = re.compile(r"memref<((?:\d+x)*)(bf16|f\d+|i\d+),\s*#hivm\.address_space<ub>>\s*$")
+_STATIC_UB = re.compile(r"memref<((?:\d+x)*)(bf16|f8E4M3FN|f8E5M2|f\d+|i\d+),\s*#hivm\.address_space<ub>>\s*$")
 _ALIGNMENT = re.compile(r"\balignment\s*=\s*(\d+)\s*:\s*i\d+")
 _MULTIBUFFER = re.compile(r"\bhivm\.multi_buffer\s*=\s*(\d+)\s*:\s*i\d+")
 _LOOP = re.compile(r"scf\.(?:for|forall|parallel|while)\b")
-_DUMP_BOUNDARY = re.compile(r"^// -----// IR Dump ", re.MULTILINE)
 _ALLOCATIONS = ("memref.alloc(", "memref.alloca(")
-_VIEWS = ("memref.cast ", "memref.subview ", "memref.reinterpret_cast ", "memref.view ", "memref.expand_shape ",
-          "memref.collapse_shape ")
+_VIEWS = ("memref.memory_space_cast ", "memref.cast ", "memref.subview ", "memref.reinterpret_cast ", "memref.view ",
+          "memref.expand_shape ", "memref.collapse_shape ")
 
 
 @dataclass(frozen=True)
@@ -30,25 +28,9 @@ class UbHardware:
     alignment_bytes: int
 
 
-@dataclass(frozen=True)
-class PreplanUbEstimate:
-    hardware: UbHardware
-    estimated_peak_bytes: int
-    no_reuse_bytes: int
-    verdict: str
-    prune_allowed: bool = False
-    # Keep allocations separated by device function. SSA names are local.
-    functions: tuple = ()
-    single_copy_peak_bytes: int = 0
-
-    @property
-    def multibuffer_delta_bytes(self):
-        return self.estimated_peak_bytes - self.single_copy_peak_bytes
-
-
 def _target_family(name):
     # Device names include SKU and stepping, while HACC may only name the family.
-    if re.fullmatch(r"Ascend950(?:PR|DT)?(?:_[A-Za-z0-9]+)*", name):
+    if name.startswith("Ascend910_95") or re.fullmatch(r"Ascend950(?:PR|DT)?(?:_[A-Za-z0-9]+)*", name):
         return "Ascend950"
     return name
 
@@ -73,31 +55,6 @@ def read_ub_hardware(ir, *, expected_target=None):
             raise UnsupportedModelError(f"{name} must be a positive whole-byte quantity")
         sizes.append(bits // 8)
     return UbHardware(target, *sizes)
-
-
-def preplan_snapshots(diagnostics):
-    """Select the modules emitted before the legacy or regbase PlanMemory pass."""
-    for block in _DUMP_BOUNDARY.split(diagnostics):
-        header, separator, ir = block.partition("\n")
-        if separator and header.startswith("Before ") and re.search(r"\(hivm-plan-memory(?:-regbase)?\)", header):
-            yield ir
-
-
-def select_ub_snapshot(diagnostics):
-    """Select the bufferized module, never a mix of separate attempts."""
-    snapshots = [
-        ir for ir in preplan_snapshots(diagnostics) if re.search(r"memref\.alloca?\([^\n]+#hivm.address_space<ub>", ir)
-    ]
-    if not snapshots:
-        return None
-    # Regbase has earlier planning passes even when there is no retry.
-    # They precede VF bufferization and can already have UB allocations.
-    if ("(hivm-plan-memory-regbase)" in diagnostics
-            or any(_target_family(t) == "Ascend950" for t in _TARGET.findall(snapshots[-1]))):
-        if re.search(r"retrying compilation|compilation then succeeded", diagnostics, re.I):
-            return None
-        return snapshots[-1]
-    return snapshots[0]
 
 
 def _vf_reuse_pairs(function):
@@ -134,7 +91,239 @@ def _vf_reuse_pairs(function):
                  for dst, (other, end, write) in once.items() if other == "write" and start < end and read == write)
 
 
-def _function_entries(function, scope_alignment, vf_pairs):
+def _is_initial_load_destination(op, definition, hits, src):
+    """Recognize a bufferized GM-to-local load into one pre-loop view only."""
+    if definition or re.search(r"async|token|event", op, re.I):
+        return False
+    load = re.fullmatch(
+        r"hivm\.hir\.load\s+ins\(\s*(%[\w.$-]+(?:#\d+)?)\s*:\s*memref<[^%]*?>\s*\)\s*"
+        r"outs\(\s*(%[\w.$-]+(?:#\d+)?)\s*:\s*memref<[^%]*?>\s*\)(.*)", op)
+    if not load:
+        return False
+    source, dest, tail = load.groups()
+    if "->" in tail:
+        return False
+    if dest not in hits:
+        return False
+    if (source == src or source in hits or src in SSA_TOKEN_RE.findall(tail) or len(hits) != 1
+            or SSA_TOKEN_RE.findall(op).count(dest) != 1):
+        return False
+    return True
+
+
+def _initial_views_expire(lines, start_src, start, src):
+    """Follow derived handles until the loop. Refuse escapes and uses across the header."""
+    views = set()
+    for pos in range(start_src + 1, len(lines)):
+        line = lines[pos]
+        definition = DEFINITION_RE.match(line)
+        op = definition[3] if definition else line
+        tokens = SSA_TOKEN_RE.findall(op)
+        if definition and definition[1] in views:
+            return False
+        if not tokens:
+            continue
+        hits = views.intersection(tokens)
+        if pos < start and op.startswith(_VIEWS) and (src in tokens or hits):
+            if (not definition or definition[2] or definition[1] == src or tokens[0] not in views | {src}
+                    or set(tokens[1:]).intersection(views | {src})):
+                return False
+            views.add(definition[1])
+            continue
+        if not hits:
+            continue
+        if pos >= start:
+            return False
+        kind = op.split()[0]
+        if kind == "hivm.hir.load" and _is_initial_load_destination(op, definition, hits, src):
+            continue
+        if kind in ("memref.copy", "memref.dim", "memref.load", "vector.load", "vector.transfer_read"):
+            continue
+        if kind in ("memref.store", "vector.store", "vector.transfer_write") and tokens[0] not in hits:
+            continue
+        if (kind == "func.call" and not definition and "hivm.vector_function" in op and re.search(r"->\s*\(\s*\)", op)):
+            continue
+        return False
+    return True
+
+
+def _conditional_update(body, point, definition, slot, carried, dst, arity):
+    """Recognize a tail if returning either a fresh VF output or the unchanged iteration argument."""
+    if len(body) < 8 or body[-4] != "} else {" or body[-2] != "}":
+        return False
+    if not all(body[i].startswith("scf.yield ") for i in (-5, -3, -1)):
+        return False
+    # Completed sibling selectors may reuse the destination's printed
+    # name. Find the enclosing arm, not the most recent opening brace.
+    stack = []
+    for i, line in enumerate(body[:definition]):
+        if line.startswith("}"):
+            if not stack:
+                return False
+            stack.pop()
+        if line.endswith("{"):
+            stack.append(i)
+    if len(stack) != 1 or not definition < point < len(body) - 5:
+        return False
+    start, = stack
+    header = DEFINITION_RE.match(body[start])
+    if not header or not header[3].startswith("scf.if ") or not header[2]:
+        return False
+    # A pipeline may conditionally signal the other core after a VF.
+    # Do not allow an arbitrary nested region in the update itself.
+    i = definition
+    while i < len(body) - 5:
+        line = body[i]
+        if line.startswith(("}", "^bb")) or line.endswith("{"):
+            if not (i > point and re.fullmatch(r"scf\.if %[\w.$-]+ \{", line) and i + 4 < len(body) - 5
+                    and body[i + 2] == "} else {" and all(body[j].startswith("hivm.hir.sync_block_set[")
+                                                          for j in (i + 1, i + 3))
+                    and re.fullmatch(r"\}(?: \{ssbuffer\.cross_buffer = \d+ : i\d+\})?", body[i + 4])):
+                return False
+            i += 5
+        else:
+            i += 1
+    new, old, returned = [SSA_TOKEN_RE.findall(body[i].partition(":")[0]) for i in (-5, -3, -1)]
+    if (len(new) != len(old) or len(new) != int(header[2]) or len(returned) != arity or new.count(dst) != 1
+            or old.count(carried) != 1 or carried in new):
+        return False
+    index = new.index(dst)
+    result = f"{header[1]}#{index}"
+    if old[index] != carried or returned[slot] != result or returned.count(result) != 1:
+        return False
+    for i, line in enumerate(body):
+        tokens = SSA_TOKEN_RE.findall(line)
+        if i >= start and dst in tokens and i not in (definition, point, len(body) - 5):
+            return False
+        if carried in tokens and i != len(body) - 3:
+            if i > point or not line.startswith("func.call ") or "hivm.vector_function" not in line:
+                return False
+    return True
+
+
+def _independent_guards(body, carried, dst):
+    """Ignore only void, unrelated, single-call VF guards before a direct yield."""
+    i = 0
+    while i < len(body):
+        line = body[i]
+        if line.startswith(("}", "^bb")) or line.endswith("{"):
+            if not (i + 2 < len(body) and re.fullmatch(r"scf\.if %[\w.$-]+ \{", line)
+                    and body[i + 1].startswith("func.call @") and "hivm.vector_function" in body[i + 1]
+                    and body[i + 1].endswith("-> ()") and body[i + 2] in ("}", "} {hivm.unlikely_condition}")
+                    and not {carried, dst}.intersection(SSA_TOKEN_RE.findall(" ".join(body[i:i + 3])))):
+                return False
+            i += 3
+        else:
+            i += 1
+    return True
+
+
+def _is_direct_loop_alias(lines, loops, allocations, uses, point, src, dst):
+    """Check a direct SCF recurrence, independently of the VF in-place heuristic."""
+    start_src, start_dst = allocations[src][0], allocations[dst][0]
+    enclosing = [(a, b) for a, b in loops if start_src < a <= point < b]
+    if len(enclosing) != 1 or "@" in src:
+        return False
+    start, end = enclosing[0]
+    if not start < start_dst < point:
+        return False
+    header = DEFINITION_RE.match(lines[start])
+    if not header or not header[3].startswith(("scf.for ", "scf.while ")):
+        return False
+    init = re.findall(r"(%[\w.$-]+)\s*=\s*(%[\w.$-]+(?:#\d+)?)", header[3].partition("(")[2])
+    slots = [i for i, (_, initial) in enumerate(init) if initial == src]
+    if len(init) != int(header[2] or 1) or len(slots) != 1:
+        return False
+    slot = slots[0]
+    carried = init[slot][0]
+    body_start = start + 1
+    body = lines[body_start:end]
+    if header[3].startswith("scf.while "):
+        # Only accept a one-to-one condition forwarding to the after block.
+        conditions = [line for line in body if line.startswith("scf.condition")]
+        blocks = [line for line in body if line.startswith("^bb")]
+        if len(conditions) != 1 or len(blocks) != 1 or "} do {" not in body:
+            return False
+        forwarded = SSA_TOKEN_RE.findall(conditions[0].partition(")")[2].partition(":")[0])
+        args = re.findall(r"(%[\w.$-]+)\s*:", blocks[0])
+        if forwarded != [arg for arg, _ in init] or len(args) != len(init):
+            return False
+        if any(carried in SSA_TOKEN_RE.findall(line) and any(view in line
+                                                             for view in _VIEWS)
+               for line in body[:body.index(blocks[0])]):
+            return False
+        carried = args[slot]
+        body_start += body.index(blocks[0]) + 1
+        body = lines[body_start:end]
+    if not body_start <= point < end:
+        return False
+    if any(src in SSA_TOKEN_RE.findall(line) for line in lines[start + 1:]):
+        return False
+    if not _initial_views_expire(lines, start_src, start, src):
+        return False
+    call = re.search(r"func.call @[^(]+\(([^)]*)\)", lines[point])
+    args = SSA_TOKEN_RE.findall(call[1]) if call else []
+    printed_dst = dst.partition("@")[0]
+    if args.count(carried) != 1 or args.count(printed_dst) != 1:
+        return False
+    if not _independent_guards(body, carried, printed_dst):
+        return _conditional_update(body, point - body_start, start_dst - body_start, slot, carried, printed_dst,
+                                   len(init))
+    if "@" in dst and any(printed_dst in SSA_TOKEN_RE.findall(line) for line in lines[body_start:start_dst]):
+        return False
+    yields = [line for line in body if line.startswith("scf.yield ")]
+    if len(yields) != 1:
+        return False
+    yielded = SSA_TOKEN_RE.findall(yields[0].partition(":")[0])
+    if len(yielded) != len(init) or yielded[slot] != printed_dst or yielded.count(printed_dst) != 1:
+        return False
+    if any(carried in SSA_TOKEN_RE.findall(line) for line in lines[point + 1:end]):
+        return False
+    if any(any(view in line for view in _VIEWS) and carried in SSA_TOKEN_RE.findall(line) for line in body):
+        return False
+    if any(any(view in line for view in _VIEWS) and printed_dst in SSA_TOKEN_RE.findall(line) for line in body):
+        return False
+    if any(point < use < end for use in uses[src]) or uses[dst] != [point, body_start + body.index(yields[0])]:
+        return False
+    return True
+
+
+@dataclass
+class Access:
+    definition: int
+    loop: tuple = ()
+    coupled: str = ""
+    marked: bool = False
+    protected: bool = False
+    dma: set = field(default_factory=set)
+    vf: list = field(default_factory=list)
+    uses: set = field(default_factory=set)
+    pipeline_alias: str | None = None
+
+
+@dataclass
+class _SlotChoice:
+    """A single-result CV selector. Both arms must resolve to known storage."""
+    result: str
+    start: int
+    arms: list = field(default_factory=list)
+    split: int | None = None
+
+
+class _LoopResults(dict):
+    """Result roots initialized by a loop's iteration arguments."""
+
+    def __init__(self, results):
+        super().__init__(results)
+        self.arguments = {}
+        self.feedback = {}
+
+
+def _function_entries(function, scope_alignment, vf_pairs, *, cv_slots=False):
+    access = {}
+    selected = {}
+    slot_sets = []
+    unsafe = set()
     allocations = {}
     aliases = {}
     scopes = []
@@ -142,48 +331,87 @@ def _function_entries(function, scope_alignment, vf_pairs):
     copies = {}
     candidates = []
     joins = []
+    exclusive = []
     regions = []
     unique_storage = set()
     loops = []
     open_loops = []
     depth = 0
 
-    lines = function.splitlines()
+    lines = [_strip_strings(line).split("//", 1)[0].strip() for line in function.splitlines()]
     for index, line in enumerate(lines):
-        line = _strip_strings(line).split("//", 1)[0].strip()
         definition = DEFINITION_RE.match(line)
         value, op = (definition[1], definition[3]) if definition else (None, line)
         operands = SSA_TOKEN_RE.findall(op)
         # MLIR permits reuse of the same printed SSA name in sibling regions.
         region = None
         if line.startswith("}") and scopes:
-            aliases = scopes.pop()
+            aliases, selected = scopes.pop()
             region = regions.pop()
-            if region is not None and not line.endswith("{"):
+            if isinstance(region, _SlotChoice) and line.startswith("} else {"):
+                region.split = index
+            elif isinstance(region, _SlotChoice) and not line.endswith("{"):
+                if len(region.arms) == 2 and all(region.arms):
+                    roots = region.arms[0] | region.arms[1]
+                    # Allocations created inside mutually exclusive branches
+                    # are not pre-existing, simultaneously resident slots.
+                    if len(roots) == 1:
+                        aliases[region.result] = next(iter(roots))
+                    else:
+                        selected[region.result] = roots
+                        if cv_slots and all(access[k].definition < region.start for k in roots):
+                            slot_sets.append(roots)
+                            unique_storage.update(roots)
+                    if region.split and all(len(arm) == 1 for arm in region.arms):
+                        left, right = (next(iter(arm)) for arm in region.arms)
+                        if region.start < access[left].definition < region.split < access[right].definition < index:
+                            # A value yielded by mutually exclusive local allocations
+                            # remains live through every consumer of the result.
+                            exclusive.append((left, right))
+            elif region is not None and not line.endswith("{"):
                 for result, root in region.items():
                     if root is not None:
                         aliases[result] = root
         if line.endswith("{"):
-            scopes.append(aliases.copy())
-            if definition and op.startswith(("scf.if ", "scf.while ", "scf.for ")):
+            scopes.append((aliases.copy(), selected.copy()))
+            if (definition and not definition[2] and (cv_slots or "-> (memref<" in op)
+                    and re.match(r"scf\.if [^ ]+ -> \((?:tensor|memref)<.*>\) \{$", op)):
+                region = _SlotChoice(value, index)
+            elif definition and op.startswith(("scf.if ", "scf.while ", "scf.for ")):
                 count = int(definition[2] or 1)
                 region = {value if count == 1 else f"{value}#{i}": None for i in range(count)}
                 if op.startswith(("scf.while ", "scf.for ")):
+                    region = _LoopResults(region)
                     init = re.findall(r"(%[\w.$-]+)\s*=\s*(%[\w.$-]+(?:#\d+)?)", op.partition("(")[2])
                     if len(init) == count:
                         for result, (arg, initial) in zip(region, init):
                             if initial in aliases:
                                 region[result] = aliases[arg] = aliases[initial]
+                                region.arguments[result] = arg
             regions.append(region)
         if regions and regions[-1]:
             current = regions[-1]
-            if line.startswith("^bb"):
+            if isinstance(current, _SlotChoice):
+                if op.startswith("scf.yield ") and len(operands) == 1:
+                    src = operands[0]
+                    current.arms.append({aliases[src]} if src in aliases else selected.get(src))
+            elif line.startswith("^bb"):
                 args = re.findall(r"(%[\w.$-]+)\s*:", line)
                 for arg, root in zip(args, current.values()):
                     if root is not None:
                         aliases[arg] = root
             elif op.startswith("scf.yield ") and len(operands) == len(current):
                 for result, operand in zip(current, operands):
+                    # Selecting a TCB update or the previous loop state is
+                    # feedback, not a pair of interchangeable rotating slots.
+                    choice = selected.get(operand)
+                    initial = current[result]
+                    if (cv_slots and isinstance(current, _LoopResults) and choice and len(choice) == 2
+                            and initial in choice
+                            and current.arguments.get(result) in current.feedback.get(operand, ())
+                            and not access[initial].coupled and any(access[k].coupled for k in choice)
+                            and any(start < index and access[initial].definition < start for start, _ in open_loops)):
+                        slot_sets = [group for group in slot_sets if group is not choice]
                     if (root := aliases.get(operand)) is None:
                         continue
                     if current[result] is not None and current[result] != root:
@@ -202,48 +430,106 @@ def _function_entries(function, scope_alignment, vf_pairs):
             if not type_match:
                 raise UnsupportedModelError(f"unsupported UB allocation type for {value}")
             shape, dtype = type_match.groups()
-            element_bits = 16 if dtype == "bf16" else int(dtype[1:])
+            element_bits = int(re.search(r"\d+", dtype)[0])
             size_bits = math.prod(int(dim) for dim in shape.split("x") if dim) * element_bits
             alignment = _ALIGNMENT.search(op)
+            if size_bits <= 0 or alignment and int(alignment[1]) <= 0:
+                raise UnsupportedModelError("invalid_allocation_geometry")
             unique = value if value not in allocations else f"{value}@{index}"
             allocations[unique] = (index, (size_bits + 7) // 8,
                                    math.lcm(scope_alignment, int(alignment[1])) if alignment else scope_alignment)
             aliases[value] = unique
-        elif definition and op.startswith(_VIEWS) and operands and operands[0] in aliases:
-            aliases[value] = aliases[operands[0]]
+            access[unique] = Access(index)
+        elif definition and op.startswith("arith.select ") and "memref<" in op:
+            roots = set()
+            for v in operands[1:]:
+                roots.update(selected.get(v, ()))
+                if v in aliases:
+                    roots.add(aliases[v])
+            if roots:
+                selected[value] = roots
+                if regions and isinstance(regions[-1], _LoopResults):
+                    regions[-1].feedback[value] = operands[1:]
+                slot_sets.append(roots)
+                for root in roots:
+                    uses[root].append(index)
+                    unique_storage.add(root)
+        elif cv_slots and definition and op.startswith("bufferization.to_tensor ") and operands:
+            # TTAdapter yields tensors while the corresponding HIVM branch
+            # yields memrefs. Carry only the storage lineage, never a new alloc.
+            src = operands[0]
+            if src in aliases or src in selected:
+                selected[value] = {aliases[src]} if src in aliases else selected[src]
+        elif definition and op.startswith(_VIEWS) and operands:
+            if operands[0] in aliases:
+                aliases[value] = aliases[operands[0]]
+            elif operands[0] in selected:
+                selected[value] = selected[operands[0]]
         elif op.startswith(("memref.dealloc ", "memref.dim ")):
             # Metadata queries and frees do not consume the contents of a buffer.
             continue
         elif op.startswith("annotation.mark "):
+            if operands and operands[0] in aliases and (coupled := re.search(r"#hivm.tightly_coupled_buffer<(\d+)>",
+                                                                             op)):
+                access[aliases[operands[0]]].coupled = coupled[1]
             if operands and operands[0] in aliases and ("memory_unique" in op or "ignore_inplace" in op):
                 unique_storage.add(aliases[operands[0]])
+                access[aliases[operands[0]]].protected = True
             if operands and operands[0] in aliases and (mark := _MULTIBUFFER.search(op)):
                 original = aliases[operands[0]]
                 count = int(mark[1])
                 if count not in range(1, 129) or (original in copies and count != copies[original]):
                     raise UnsupportedModelError(f"invalid or conflicting multibuffer count for {original}")
                 copies[original] = count
+                access[original].marked = True
         else:
             call = re.match(r"func.call @([^(]+)\(([^)]*)\)", op)
             if call and "hivm.vector_function" in op:
                 args = SSA_TOKEN_RE.findall(call[2])
                 roots = [aliases.get(v) for v in args]
+                for src, dst in vf_pairs.get(call[1], ()):
+                    if max(src, dst) < len(roots):
+                        for position, role in ((src, "read"), (dst, "write")):
+                            if roots[position]:
+                                access[roots[position]].vf.append((index, role))
                 known = [v for v in roots if v is not None]
                 if len(known) == len(set(known)):
                     for src, dst in vf_pairs.get(call[1], ()):
                         if max(src, dst) < len(roots) and roots[src] and roots[dst]:
                             candidates.append((index, roots[src], roots[dst]))
-            for operand in operands:
-                if operand in aliases:
-                    uses[aliases[operand]].append(index)
+            for pos, operand in enumerate(operands):
+                for root in ([aliases[operand]] if operand in aliases else selected.get(operand, ())):
+                    uses[root].append(index)
+                    facts = access[root]
+                    facts.uses.add(index)
+                    if op.startswith("memref.copy ") and len(operands) == 2:
+                        facts.dma.add("store" if pos == 0 else "load")
+                    if op.startswith(("hivm.hir.load ", "hivm.hir.store ")):
+                        if op.startswith("hivm.hir.load ") and operand in SSA_TOKEN_RE.findall(
+                                op.partition("outs(")[2]):
+                            facts.dma.add("load")
+                        if op.startswith("hivm.hir.store ") and operand in SSA_TOKEN_RE.findall(
+                                op.partition("outs(")[0]):
+                            facts.dma.add("store")
+                    if re.search(r"async|token|event", op, re.I):
+                        facts.protected = True
+                        unsafe.add(root)
+                        unique_storage.add(root)
 
     # PlanMemory merges eligible gen/kill storage before expanding the maximum
     # marked multiplicity of each group. Avoid aliasing competing pipeline copies.
     groups = {}
+    for left, right in exclusive:
+        if (left not in unique_storage and right not in unique_storage and not access[left].coupled
+                and not access[right].coupled and allocations[left][1:] == allocations[right][1:]
+                and copies.get(left, 1) == copies.get(right, 1) == 1):
+            groups[left] = groups[right] = left
     # Match PlanMemory's SCF result/init aliases before evaluating optional
     # VF reuse. A merged storage entry uses the maximum copy count, not a sum.
     for left, right in joins:
-        if left in unique_storage or right in unique_storage or allocations[left][1:] != allocations[right][1:]:
+        if (left in unique_storage or right in unique_storage or allocations[left][1:] != allocations[right][1:]
+                or max(uses[left], default=-1) > min(uses[right], default=-1)):
+            # A join alone does not prove that the initial value is dead.
             continue
         first, second = groups.get(left, left), groups.get(right, right)
         if first != second:
@@ -251,70 +537,76 @@ def _function_entries(function, scope_alignment, vf_pairs):
                 if groups[member] == second:
                     groups[member] = first
             groups[left] = groups[right] = first
+    # A direct loop init / yield join represents the same carried storage.
+    # Keep ordinary VF candidates subject to their existing loop guard.
     for point, src, dst in candidates:
-        if (src in unique_storage or dst in unique_storage or src in groups or dst in groups
-                or allocations[src][1:] != allocations[dst][1:] or max(uses[src]) != point or min(uses[dst]) != point
+        if (src in groups or dst in groups or src in unique_storage or dst in unique_storage
+                or allocations[src][1] != allocations[dst][1] or copies.get(dst, 1) != 1):
+            continue
+        if (src, dst) not in joins or any((src in join or dst in join) and set(join) != {src, dst} for join in joins):
+            continue
+        # Conditional pipeline updates can share their carried slot only
+        # while the pipelined schedule survives. Keep the original entries
+        # separate for a projection to a different loop structure.
+        same_alignment = allocations[src][2] == allocations[dst][2]
+        if "@" in dst and not same_alignment and (dst, src) in joins:
+            continue
+        if same_alignment and (not cv_slots or (dst, src) not in joins or copies.get(src, 1) != 1):
+            continue
+        if not _is_direct_loop_alias(lines, loops, allocations, uses, point, src, dst):
+            continue
+        if same_alignment:
+            access[src].pipeline_alias = access[dst].pipeline_alias = src
+            unique_storage.update((src, dst))
+            continue
+        alignment = math.lcm(allocations[src][2], allocations[dst][2])
+        for name in (src, dst):
+            allocations[name] = (*allocations[name][:2], alignment)
+            groups[name] = src
+    # Only an output of the immediately preceding proven gen/kill link
+    # can extend a VF chain. SCF aliases and rotating banks never qualify.
+    tails = {}
+    for point, src, dst in candidates:
+        if (src in unique_storage or dst in unique_storage or (src in groups and src not in tails) or dst in groups
+                or allocations[src][1] != allocations[dst][1] or max(uses[src]) != point or min(uses[dst]) != point
                 or min(uses[src]) == point or copies.get(src, 1) > 1 and copies.get(dst, 1) > 1):
             continue
         if any(allocations[src][0] < start <= point <= end for start, end in loops):
             continue
-        groups[dst] = groups.setdefault(src, src)
+        chain = tails.get(src, (src, )) + (dst, )
+        if len(chain) > 2:
+            if (any(
+                    copies.get(k, 1) != 1 or access[k].dma or access[k].coupled or access[k].marked
+                    or allocations[k][2] != allocations[src][2] for k in chain)
+                    or any(not lines[i].startswith("func.call ") or "hivm.vector_function" not in lines[i]
+                           for i in uses[src])):
+                continue
+        # Gen/kill can share one block with a common alignment, provided
+        # the last read and first write are the proven in-place VF pair.
+        alignment = math.lcm(allocations[src][2], allocations[dst][2])
+        for name in (src, dst):
+            allocations[name] = (*allocations[name][:2], alignment)
+            groups[name] = chain[0]
+        tails[dst] = chain
         unique_storage.add(src)
     entries = []
     for value, (index, size, alignment) in allocations.items():
         # An unobserved consumer is not evidence of a free buffer.
         lifetime = uses.get(value, [index, len(lines)])
         first, last = min(lifetime), max(lifetime)
+        if value in unsafe:
+            last = len(lines)
+        if not size or alignment < 1:
+            raise UnsupportedModelError("invalid_allocation_geometry")
+        for start, end in loops:
+            if start < index < end and re.search(r"\bscf\.(?:for|while)\b", lines[start]):
+                access[value].loop = (start, end)
+                break
         for start, end in loops:
             if index < start and any(start <= use <= end for use in lifetime):
                 first, last = min(first, start), max(last, end)
-        if alignment < 1:
-            raise UnsupportedModelError(f"invalid UB buffer geometry for {value}")
         entries.append(
             MemoryEntry(value, size, (LifeInterval(first, last), ), alignment, multiplicity_kind="fixed",
                         fixed_count=copies.get(value, 1), alias_group=groups.get(value)))
-    return entries
-
-
-def _copy_plan(entries, capacity, count=None):
-    from dataclasses import replace
-
-    if count is not None:
-        entries = [replace(e, fixed_count=count) if e.fixed_count > 1 else e for e in entries]
-    # Multiplicity is absolute per marked allocation. Never multiply the whole
-    # function or add the marked bytes on top of an already expanded plan.
-    return plan_lite(entries, multibuffer_num=1, ub_capacity_bytes=capacity, entry_graph_complete=False)
-
-
-def estimate_preplan_ub(ir, *, expected_target=None, disable_ordinary_multibuffer=False):
-    """Estimate peak using explicit allocations, views, and local def-use.
-
-    This projection cannot prove the compiler's inter-region liveness,
-    scratch allocation, alias, or in-place reuse decisions. It is advisory.
-    Input must be a single module snapshot taken before memory placement.
-    """
-    hardware = read_ub_hardware(ir, expected_target=expected_target)
-    functions = []
-    modules = _FUNCTION.split(ir)[1:]
-    vf_pairs = {fn.partition("(")[0]: _vf_reuse_pairs(fn) for fn in modules if "vector.transfer_write" in fn}
-    for function in modules:
-        header = function.partition("\n")[0]
-        if "hivm.backup_function" in header or "#hacc.function_kind<HOST>" in header:
-            continue
-        if disable_ordinary_multibuffer:
-            function = _MULTIBUFFER.sub("hivm.multi_buffer = 1 : i32", function)
-        if entries := _function_entries(function, hardware.alignment_bytes, vf_pairs):
-            functions.append(entries)
-    if not functions:
-        raise UnsupportedModelError("pre-PlanMemory IR contains no explicitly scoped UB allocations")
-    plans = [_copy_plan(entries, hardware.capacity_bytes) for entries in functions]
-    singles = [
-        _copy_plan(entries, hardware.capacity_bytes, 1) if any(e.fixed_count > 1
-                                                               for e in entries) else plan
-        for entries, plan in zip(functions, plans)
-    ]
-    peak = max(plan.predicted_peak_bytes for plan in plans)
-    verdict = "estimated_over_budget" if peak > hardware.capacity_bytes else "estimated_within_budget"
-    return PreplanUbEstimate(hardware, peak, max(plan.no_reuse_required_bytes for plan in plans), verdict,
-                             functions=tuple(map(tuple, functions)),
-                             single_copy_peak_bytes=max(plan.predicted_peak_bytes for plan in singles))
+    slots = {frozenset(group) for group in slot_sets if len(group) > 1}
+    return tuple(entries), access, [group for group in slots if not any(group < other for other in slots)]

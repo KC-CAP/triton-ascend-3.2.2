@@ -11,13 +11,25 @@ _RECOVERY_OPTIONS = {
 }
 _ERROR = re.compile(
     r"^(?:loc\([^\r\n]*\):\s*|[\w./+-]+:\s*)?(?:(?:fatal |LLVM )?error:\s*|\[(?:ERROR|FATAL)\]\s*)(.*)$", re.I)
-_PIPELINE_SUMMARY = re.compile(r"Failed to run BiSheng(?:IR|HIR) pipeline[.!]?", re.I)
+# These wrappers accompany a concrete diagnostic. Never infer overflow from a wrapper alone.
+_PIPELINE_SUMMARY = re.compile(
+    r"Failed to run (?:BiSheng(?:IR|HIR)|BiShengIR regbase|buildFinalHIVMPipelines) pipeline[.!]?", re.I)
 _UB_OVERFLOW = re.compile(
     r"ub overflow, requires (\d{1,20}) bits while (\d{1,20}) bits available[.!]?"
     r"(?: \(possible reason: [^\r\n]*\))?", re.I)
 _VENDOR_SUCCESS = re.compile(r"^\[NOTE\] (?:Due to [^,\n]+, )?automatically (.*); compilation then succeeded\.$",
                              re.I | re.M)
 _VENDOR_CHANGE = re.compile(r"set ([\w-]+) to (true|false)(?: \(due to [^)]+\))?", re.I)
+
+
+def allocated_ub_bits(stdout):
+    """Return the largest per-core PlanMemory allocation, in bits."""
+    sizes = re.findall(r"\bAllocated\s+UB\s+size\s*=\s*(\d+)\s*bits\b", stdout)
+    if sizes:
+        return max(map(int, sizes))
+    # Older compilers report the same field without the Allocated prefix.
+    match = re.search(r"\bUB\s+size\s*=\s*(\d+)\s*bits\b", stdout)
+    return int(match[1]) if match else None
 
 
 def a2_ub_recovery_options(arch, explicit_options):

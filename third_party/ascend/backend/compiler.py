@@ -36,7 +36,6 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Dict, Optional, Tuple, Union
 from .debug_line_rewriter import rewrite_debug_line
-from .ub_probe import active_ub_probe, run_ub_probe
 
 from triton import knobs
 from triton._C.libtriton import ir, passes, ascend, buffer_ir
@@ -561,13 +560,6 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True, plan_compute_block_dum
     with tempfile.TemporaryDirectory() as tmpdir:
         src_path = os.path.join(tmpdir, "kernel.ttir.mlir")
         dst_path = os.path.join(tmpdir, "kernel.ttadapter.mlir")
-        capture_ub_plan = False
-        if (opt.autotune_ub_budget_bytes is not None or active_ub_probe() is not None) and not plan_compute_block_dump:
-            from .runtime.costmodel_runtime import ub_model_coordinates
-
-            capture_ub_plan = ub_model_coordinates(opt) == (1, 1)
-            if capture_ub_plan:
-                plan_compute_block_dump = os.path.join(tmpdir, "autotune-ub-plan.mlir")
         if opt.debug:
             Path(src_path).write_text(ttir_code)
         triton_adapter_opt_path = _get_triton_adapter_opt_path()
@@ -675,8 +667,6 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True, plan_compute_block_dum
         _adjust_metadata_by_module_result(mod, metadata, opt, enable_mixed_cv=enable_mixed_cv,
                                           disable_auto_inject_block_sync=disable_auto_inject_block_sync,
                                           set_workspace_multibuffer=set_workspace_multibuffer)
-        if (capture_ub_plan and metadata["enable_dynamic_cv_pipeline"] and Path(plan_compute_block_dump).is_file()):
-            metadata["autotune_ub_plan_ir"] = Path(plan_compute_block_dump).read_text(encoding="utf-8")
         _export_program_grid_metadata(mod, metadata)
         if "block_batching" in metadata:
             metadata["block_batching"]["memory_lowering"] = {
@@ -941,20 +931,9 @@ def _run_vendor_npubin(cmd, env, opt, metadata, tmpdir, bin_path, *, cv_resource
     report = metadata.get("block_batching")
     exact_ub_config = metadata.pop("_ubtuner_exact_config", False)
     run = functools.partial(subprocess.run, env=env, capture_output=True, check=True)
-    probe = active_ub_probe() if report is None and not knobs.compilation.override else None
-    if probe is not None:
-        from .utils import _probe_bishengir_compile_help
-
-        # Probe options do not change the compilation identity. An already
-        # cached anchor without a snapshot can use the regular scoring path.
-        compiler_help = _probe_bishengir_compile_help()
-        if "--mlir-print-ir-before=" not in compiler_help:
-            probe = None
     try:
-        if probe is not None:
-            result = run_ub_probe(run, cmd, compiler_help, register_based=opt.compile_on_910_95)
-        elif (report is None and not exact_ub_config and getattr(opt, "a2_ub_recovery_options", ())
-              and not knobs.compilation.override):
+        if (report is None and not exact_ub_config and getattr(opt, "a2_ub_recovery_options", ())
+                and not knobs.compilation.override):
             from .ub_recovery import compile_with_ub_recovery
             from .utils import _probe_bishengir_compile_help
 
@@ -964,8 +943,6 @@ def _run_vendor_npubin(cmd, env, opt, metadata, tmpdir, bin_path, *, cv_resource
         else:
             result = run(cmd)
     except subprocess.CalledProcessError as error:
-        if probe is not None:
-            probe["result"] = error
         if opt.debug:
             _save_npuir_debug_output(error.stdout, error.stderr, tmpdir, metadata["hash"])
         if report is not None:
@@ -973,8 +950,6 @@ def _run_vendor_npubin(cmd, env, opt, metadata, tmpdir, bin_path, *, cv_resource
             if decline is not None:
                 return decline
         raise
-    if probe is not None:
-        probe["result"] = result
     if opt.debug:
         _save_npuir_debug_output(result.stdout, result.stderr, tmpdir, metadata["hash"])
     if report is not None:
@@ -1116,7 +1091,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             _compile_option_list += ["--enable-debug-info=true"]
         if _enable_msdebug():
             _compile_option_list += ["--enable-debug-variables=true"]
-        if _enable_print_ub_bits() or opt.autotune_ub_budget_bytes is not None:
+        if _enable_print_ub_bits():
             _compile_option_list += ["--enable-print-memory-allocated-size"]
 
         enable_hivm_auto_cv_balance = metadata["enable_hivm_auto_cv_balance"]
@@ -1171,14 +1146,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
 
         if (metadata["enable_dynamic_cv_pipeline"] == True
                 and _is_a5_target_arch(metadata.get("target_arch", metadata.get("arch", "")))):
-            use_ub_model_profile = False
-            if opt.autotune_ub_budget_bytes is not None:
-                from .runtime.costmodel_runtime import ub_model_coordinates
-
-                use_ub_model_profile = ub_model_coordinates(opt) is not None
-            if use_ub_model_profile:
-                _compile_option_list += ["--enable-vf-operand-substitution=False"]
-            elif not metadata.get("disable_vf_operand_substitution", False):
+            if not metadata.get("disable_vf_operand_substitution", False):
                 _compile_option_list += ["--enable-vf-operand-substitution=True"]
 
         enable_flatten = metadata["enable_flatten"]
@@ -1261,12 +1229,41 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             _compile_option_list += ["--enable-hivm-batch-matmul"]
         cmd_list = ([npu_compiler_path, ttadapter_path] + _compile_option_list + ["-o", bin_file])
 
+        from .ub_capture import capture_command, extract_snapshot
+
+        phase = getattr(opt, "ascend_ub_trial", None)
+        capture_reason = "capture_disabled"
+        if phase and not getattr(opt, "enable_tla_mode", False) and (phase == "expanded"
+                                                                     or metadata.get("block_batching") is None):
+            from .utils import _probe_bishengir_compile_help
+
+            cmd_list, capture_reason = capture_command(cmd_list, _probe_bishengir_compile_help(), phase=phase)
         if opt.debug or knobs.autotuning.print:
             print_cmd_list = cmd_list.copy()
             print_cmd_list[1], print_cmd_list[-1] = _get_dump_paths(metadata["hash"], ttadapter_path, bin_path)
             print(f"[DEBUG] cmd_list: {shlex.join(print_cmd_list)}")
+        try:
+            ret = _run_vendor_npubin(cmd_list, env, opt, metadata, tmpdir, bin_path, cv_resources=True)
+        except subprocess.CalledProcessError as error:
+            # Preserve only a confirmed A5 overflow. The compiler wraps this
+            # exception in MLIRCompilationError and retains it as __cause__.
+            from .ub_recovery import _overflow_evidence
 
-        ret = _run_vendor_npubin(cmd_list, env, opt, metadata, tmpdir, bin_path, cv_resources=True)
+            snapshot = None
+            if capture_reason is None:
+                snapshot, capture_reason = extract_snapshot(error)
+            if (_is_a5_target_arch(getattr(opt, "target_arch", "")) and not getattr(opt, "enable_tla_mode", False)
+                    and (overflow := _overflow_evidence(error)) is not None):
+                effective = {
+                    key: metadata.get(key, getattr(opt, key, None))
+                    for key in ("enable_dynamic_cv_pipeline", "enable_outer_main_loop", "buf_slot_num_of_veccore",
+                                "buf_slot_num_of_crosscore", "buf_slot_num_of_gm", "num_stages", "multibuffer",
+                                "multibuffer_mode", "enable_preload", "vf_fusion_mode")
+                }
+                if effective["vf_fusion_mode"] is None:
+                    effective["vf_fusion_mode"] = getattr(opt, "vf_fusion_mode", None)
+                error.ascend_ub_failure = (overflow, linalg, effective, snapshot, capture_reason, opt.target_arch)
+            raise
         if isinstance(ret, BatchDecline):
             return ret
 
@@ -1274,21 +1271,16 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             metadata["proton_metadata"] = json.loads(proton_metadata_path.read_text(encoding="utf-8"))
 
         stdout_str = ret.stdout.decode('utf-8') if ret.stdout else ''
-        match = re.search(r'UB\s+size\s*=\s*(\d+)\s*bits', stdout_str)
-        if match:
-            # get the ub bits of triton kernel from bisheng for inductor autotune using
-            metadata["required_ub_bits"] = int(match.group(1))
+        from .ub_recovery import allocated_ub_bits
+        required_bits = allocated_ub_bits(stdout_str)
+        if required_bits is not None:
+            metadata["required_ub_bits"] = required_bits
 
         if not Path(bin_path).exists():
             error_msg = ret.stderr.decode('utf-8') if ret.stderr else ''
             print(f"[DEBUG] {bin_path} is not found")
             print(f"[DEBUG] Stderr:\n{error_msg}")
             raise subprocess.CalledProcessError(ret.returncode, cmd_list, ret.stdout, ret.stderr)
-
-        if opt.autotune_ub_budget_bytes is not None:
-            from .runtime.costmodel_runtime import enforce_autotune_ub_budget
-
-            metadata["autotune_ub_peak_bits"] = enforce_autotune_ub_budget(stdout_str, opt.autotune_ub_budget_bytes)
 
         if opt.debug:
             _dump_kernel_binary(metadata["hash"], bin_path)
@@ -1623,8 +1615,6 @@ class NPUOptions:
     deprecated_fp8_dtypes: Tuple[str] = ()
     deprecated_fp8_dot_operand_dtypes: Tuple[str] = ()
     vf_merge_level: int = 1
-    autotune_ub_budget_bytes: Optional[int] = None
-    autotune_ub_vf_merge_level: Optional[int] = None
     # Backend-owned set of vendor options that the caller left adjustable.
     a2_ub_recovery_options: tuple = field(default=(), init=False)
     default_dot_input_precision: str = "ieee"
@@ -2047,6 +2037,14 @@ class AscendBackend(BaseBackend):
             # Frontend identity comes from the source.
             # A launch keyword alone cannot select TLA.
             object.__setattr__(options, "enable_tla_mode", frontend_kind == "tla")
+            phase = normalized_opts.get("ascend_ub_trial")
+            if phase in ("original", "expanded") and _is_a5_target_arch(self.target.arch):
+                from .ub_capture import trial_phase
+
+                # Include the trial phase in NPUOptions.hash() across the
+                # JIT -> compile options round trip, without a public switch.
+                if trial_phase.get() == phase:
+                    object.__setattr__(options, "ascend_ub_trial", phase)
             if (not options.enable_tla_mode and not options.is_pure_simt and not options.ir_override
                     and self.target.arch.lower().startswith("ascend910b")):
                 from .ub_recovery import a2_ub_recovery_options
@@ -2061,13 +2059,6 @@ class AscendBackend(BaseBackend):
                 object.__setattr__(options, "enable_dynamic_cv_pipeline", False)
             elif options.enable_dynamic_cv_pipeline is None:
                 object.__setattr__(options, "enable_dynamic_cv_pipeline", options.compile_on_910_95)
-            if options.autotune_ub_budget_bytes is not None:
-                if not _is_a5_target_arch(self.target.arch) or options.is_pure_simt or options.enable_tla_mode:
-                    raise ValueError("costmodel ub_budget_bytes requires the Ascend A5 Triton vector or mixed pipeline")
-                if options.ir_override or knobs.compilation.override:
-                    raise ValueError("costmodel ub_budget_bytes requires compilation without an IR or binary override")
-                if options.autotune_ub_vf_merge_level is not None:
-                    object.__setattr__(options, "vf_merge_level", options.autotune_ub_vf_merge_level)
             if not internal_options:
                 _normalize_bishengir_simt_optimization_for_context(options, normalized_opts)
                 # Community JIT rejects the legacy launch keyword "stream"
@@ -2079,11 +2070,6 @@ class AscendBackend(BaseBackend):
             raise NotImplementedError(f"Backend '{self.target.backend}' is not supported. "
                                       "Please ensure the target backend is set to 'npu'.")
         return options
-
-    def prune_configs_by_costmodel(self, fn, configs, named_args, runtime_kwargs, policy):
-        from .runtime.costmodel_runtime import prune_configs_by_costmodel
-
-        return prune_configs_by_costmodel(self, fn, configs, named_args, runtime_kwargs, policy)
 
     def pack_metadata(self, metadata):
         # collect necessary metadata to launch kernels
