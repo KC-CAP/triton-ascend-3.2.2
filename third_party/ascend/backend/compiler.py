@@ -1229,7 +1229,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             _compile_option_list += ["--enable-hivm-batch-matmul"]
         cmd_list = ([npu_compiler_path, ttadapter_path] + _compile_option_list + ["-o", bin_file])
 
-        from .ub_capture import capture_command, extract_snapshot
+        from .ub_capture import capture_command, extract_snapshot, sibling_optimizer, timed_stage
 
         phase = getattr(opt, "ascend_ub_trial", None)
         capture_reason = "capture_disabled"
@@ -1243,17 +1243,21 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             print_cmd_list[1], print_cmd_list[-1] = _get_dump_paths(metadata["hash"], ttadapter_path, bin_path)
             print(f"[DEBUG] cmd_list: {shlex.join(print_cmd_list)}")
         try:
-            ret = _run_vendor_npubin(cmd_list, env, opt, metadata, tmpdir, bin_path, cv_resources=True)
+            with timed_stage("vendor_seconds"):
+                ret = _run_vendor_npubin(cmd_list, env, opt, metadata, tmpdir, bin_path, cv_resources=True)
         except subprocess.CalledProcessError as error:
             # Preserve only a confirmed A5 overflow. The compiler wraps this
             # exception in MLIRCompilationError and retains it as __cause__.
             from .ub_recovery import _overflow_evidence
 
             snapshot = None
+            optimizer = None
             if capture_reason is None:
-                snapshot, capture_reason = extract_snapshot(error)
+                optimizer = sibling_optimizer(npu_compiler_path)
+                snapshot, capture_reason = extract_snapshot(error, optimizer)
+            overflow = _overflow_evidence(error) or getattr(error, "ascend_plan_evidence", None)
             if (_is_a5_target_arch(getattr(opt, "target_arch", "")) and not getattr(opt, "enable_tla_mode", False)
-                    and (overflow := _overflow_evidence(error)) is not None):
+                    and overflow is not None):
                 effective = {
                     key: metadata.get(key, getattr(opt, key, None))
                     for key in ("enable_dynamic_cv_pipeline", "enable_outer_main_loop", "buf_slot_num_of_veccore",
@@ -1263,6 +1267,8 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                 if effective["vf_fusion_mode"] is None:
                     effective["vf_fusion_mode"] = getattr(opt, "vf_fusion_mode", None)
                 error.ascend_ub_failure = (overflow, linalg, effective, snapshot, capture_reason, opt.target_arch)
+                if snapshot and optimizer and getattr(error, "ascend_before_vf", None):
+                    error.ascend_vf_optimizer = optimizer
             raise
         if isinstance(ret, BatchDecline):
             return ret

@@ -19,6 +19,9 @@ class Forecast:
     source: int | None = None
     trace: tuple = ()
     binding: str = "unknown"
+    vf_seconds: float = 0.0
+    vf_status: str = ""
+    static_equivalent: bool = False
 
 
 def _key(options):
@@ -60,6 +63,56 @@ def _family_key(entries, group):
     return None
 
 
+def _constant_fill(function):
+    """A unary VF writing a constant through a private view, with no input reads."""
+    header, _, body = function.partition("\n")
+    args = re.findall(r"(%[\w.$-]+)\s*:", header)
+    if len(args) != 1 or not all(
+            re.match(r"(?:%[\w.$-]+ = (?:arith.constant|memref.subview)|scf.for |vector.transfer_write |return\b|})",
+                     line.strip()) for line in body.splitlines() if line.strip()):
+        return False
+    view = re.search(r"(%[\w.$-]+) = memref.subview (%[\w.$-]+)\[", body)
+    write = re.search(r"vector.transfer_write (%[\w.$-]+), (%[\w.$-]+)\[", body)
+    return bool(view and write and view[2] == args[0] and write[2] == view[1]
+                and write[1] in re.findall(r"(%[\w.$-]+) = arith.constant dense<", body)
+                and body.count("vector.transfer_write") == body.count("memref.subview") == 1)
+
+
+def _initial_selects(lines, entries, access, groups, fills):
+    # A constant local fallback can feed several different TCB selects.
+    # Neither arm is a rotating vector slot. Keep both allocations, and
+    # leave the TCB arm under the regular cross-core ID checks.
+    if not fills:
+        return set()
+    by_id = {e.entry_id: e for e in entries}
+    result = set()
+    for group in groups:
+        local = [n for n in group if not access[n].coupled]
+        if len(group) != 2 or len(local) != 1 or len({by_id[n].size_bytes for n in group}) != 1:
+            continue
+        name = local[0]
+        facts = access[name]
+        if not facts.loop or any(access[n].loop != facts.loop or by_id[n].fixed_count != 1 or by_id[n].alias_group
+                                 or access[n].protected or access[n].marked or access[n].dma for n in group):
+            continue
+        initialized = False
+        selected = set()
+        for line in lines[facts.definition + 1:]:
+            if name not in preplan.SSA_TOKEN_RE.findall(line):
+                continue
+            call = re.search(r"func.call @([^(]+)\(([^)]*)\).*hivm.vector_function", line)
+            if not initialized and call and call[1] in fills and call[2] == name:
+                initialized = True
+            elif initialized and " = arith.select " in line:
+                selected.add(frozenset(preplan.SSA_TOKEN_RE.findall(line.split(" : ")[0])[-2:]))
+            else:
+                break
+        else:
+            if group in selected and selected.issubset(groups):
+                result.add(group)
+    return result
+
+
 def _vector_groups(groups, access):
     # A cross-core bank may also be selected by arith.select / scf.if.
     # It is already accounted for by its TCB id on both AIC and AIV.
@@ -74,10 +127,11 @@ def _vector_groups(groups, access):
 
 
 class _Front:
-    """Use TTAdapter for lineage only. Its tensors never enter the UB sum."""
+    """TTAdapter lineage and liveness. Never add a full tensor graph to a physical graph."""
 
     def __init__(self, ir, alignment):
         model = AdapterModel(ir)
+        self.while_count = ir.count("scf.while ")
         self.buffers = model.buffers
         self.mixed = (model._mixed or "hivm.tightly_coupled_buffer" in ir
                       or bool(re.search(r'\bmix_mode\s*=\s*"mix"|\blinalg\.(?:batch_)?matmul_transpose_[ab]\b', ir)))
@@ -196,7 +250,7 @@ class _Layout:
             raise UnsupportedModelError("alternate_cross_mapping")
 
 
-def _live_bytes(objects, *, exclude_largest=False):
+def _live_bytes(objects, *, exclude_largest=False, resident=None):
     """Peak co-live TTAdapter scratch. Intervals include the consuming operation."""
     live = Counter()
     events = defaultdict(list)
@@ -210,7 +264,10 @@ def _live_bytes(objects, *, exclude_largest=False):
             total += sign * size
             if not live[size]:
                 del live[size]
-        peak = max(peak, total - (max(live, default=0) if exclude_largest else 0))
+        covered = max(live, default=0) if exclude_largest else 0
+        if resident:
+            covered = max(covered, sum(size * count for size, count in (live & resident).items()))
+        peak = max(peak, total - covered)
     return peak
 
 
@@ -263,6 +320,8 @@ class _Schedule:
         self.scratch = {}
         self.vf_reserve = None
         self.static_prefetch = 0
+        self.static_live = None
+        self.pipeline_loads = False
         self.static_stores = set()
         self.binding = "unknown"
         self.tile_sizes = {}
@@ -333,22 +392,42 @@ class _Schedule:
 
     def _static_transfers(self, scope, before, front):
         buffers = front.buffers
-        # A static matmul has no TCB ids. Only collapse a rotating exchange
-        # family if the observed groups cover all ids and each logical result
-        # has a distinct, non-overlapping producer with matching geometry.
+        # A static matmul has no TCB ids. Check coverage and geometry
+        # against the original selector families before collapsing slots.
         products = [o for o in buffers if o.op in ("linalg.matmul", "linalg.batch_matmul")]
         if not products:
             return
-        overlap = _live_bytes(products, exclude_largest=True)
-        self.scratch["concurrent_products"] = overlap
+        # Singleton exchanges selected against a local fill have dedicated
+        # storage. Only deduct as many matching products as are live.
+        resident = Counter(before.cross[scope.access[k].coupled].logical for k in scope.initial_cross & scope.cross)
+        overlap = _live_bytes(products, exclude_largest=True, resident=resident)
         groups = scope.cross_groups
-        if (not overlap and len(set(o.size for o in products)) == len(products)
-                and Counter(k for g in groups for k in g) == Counter(scope.cross)):
+        if groups and scope.initial_cross:
+            # A one-shot exchange selected against a constant is already a
+            # singleton. Include it in the static matmul coverage check.
+            groups = groups + [frozenset((n, )) for n in sorted(scope.initial_cross & scope.cross)]
+        # A TTAdapter matmul already represented by an exchange does not
+        # need a second logical accumulator for the same live interval.
+        products_by_size = Counter(o.size for o in products)
+        contracted = front.while_count and before.front.while_count > front.while_count
+        exchanges = Counter(b.logical for b in before.cross.values())
+        self.scratch["concurrent_products"] = 0 if products_by_size == exchanges else overlap
+        if groups and Counter(k for g in groups for k in g) == Counter(scope.cross):
             sizes = [{before.cross[scope.access[k].coupled].logical for k in g} for g in groups]
-            if (all(len(sz) == 1 and _family_key(scope.entries, g) for sz, g in zip(sizes, groups))
-                    and Counter(next(iter(sz)) for sz in sizes) == Counter(o.size for o in products)):
-                for group in groups:
-                    self.replaced.update(group - {min(group)})
+            if all(len(sz) == 1 and _family_key(scope.entries, g) for sz, g in zip(sizes, groups)):
+                families = Counter(next(iter(sz)) for sz in sizes)
+                unsplit = all(before.cross[scope.access[e.entry_id].coupled].logical == e.size_bytes
+                              for e in scope.entries
+                              if e.entry_id in scope.cross)
+                unambiguous = not overlap and len(products_by_size) == len(products)
+                repeated = all(n > 1 for n in products_by_size.values())
+                if ((unsplit or unambiguous or repeated or (contracted and families == products_by_size))
+                        and families.keys() == products_by_size.keys()
+                        and all(count <= products_by_size[size] for size, count in families.items())):
+                    for group in groups:
+                        self.replaced.update(group - {min(group)})
+                    if families == products_by_size:
+                        self.scratch["concurrent_products"] = 0
 
         # Unsplit TTAdapter tensors use the logical shape. The baseline
         # maps logical to physical AIV tiles. Do not assume a fixed split.
@@ -362,8 +441,30 @@ class _Schedule:
             o for o in buffers if o.unplaced and o.load and not o.cube_read and o.dma_start is not None
             and not o.unscoped_dma and o.size not in loads
         ]
+        # A transpose feeding the Cube can be lowered without a standalone
+        # AIV load. Do not invent a second full GM tile when the only
+        # observed pipeline transfers are rotating exchanges.
+        if groups and not loads:
+            pending = [o for o in pending if "linalg.transpose" not in o.consumers]
+        # Static preload targets the exchange, not every GM read in
+        # the old software pipeline. Automatic DMA copies are separate.
+        self.pipeline_loads = bool(scope.to_l1 and loads and products)
         if len(scales) == 1 and next(iter(scales))[1] == 0:
             scale, _ = scales.pop()
+            # The static lowering may fold an entire pipeline loop. The
+            # dynamic locals and their intervals no longer describe this
+            # body. Use its live tensors only when every matmul corresponds
+            # to one collapsed exchange, with one uniform physical split.
+            if (scale > 1 and contracted and not scope.banks and not scope.initial_cross and scope.cross_groups
+                    and Counter(k for g in scope.cross_groups for k in g) == Counter(scope.cross)
+                    and len(self.replaced) + len(products) == len(scope.cross)
+                    and len(products) == len(scope.cross_groups)):
+                live = (_live_bytes(buffers) + scale - 1) // scale
+                self.static_live = (live, max(products_by_size) // scale)
+            # Concurrent products of repeated, split matmuls may still
+            # require a staging tile after removing the rotated slots.
+            if scale > 1 and self.replaced and overlap and all(n > 1 for n in products_by_size.values()):
+                self.scratch["concurrent_products"] = (overlap + scale - 1) // scale
             stores = {o.size for o in buffers if o.store}
             for e in scope.entries:
                 facts = scope.access[e.entry_id]
@@ -432,6 +533,12 @@ class _Schedule:
         old, new = geometry(before), geometry(after)
         if old == new:
             return
+        if paired and not old and not scope.banks and before.cross and after.cross and new:
+            # The alternate TTAdapter can introduce explicit local AIV
+            # slots where the original had only cross-core exchanges.
+            # Charge every new bank once. Never remove a pre-existing local.
+            self.extra.extend(after.plain + after.vector)
+            return
         if set(scope.selects) != scope.banks:
             raise UnsupportedModelError("vector_slot_mapping")
         # A chain may collapse to a singleton. If the baseline itself had
@@ -466,6 +573,36 @@ class _Schedule:
         # Use the original ID to infer the physical geometry for new IDs.
         prior, current = before.cross, after.cross
         ids = self._validate_cross(scope, prior)
+        if any(k in current and current[k].logical != bank.logical for k, bank in prior.items()):
+            # IDs are local to a lowering. Accept renumbering only for
+            # uniform expansion/contraction of the complete geometry
+            # multiset. Do not match partially named or heterogeneous banks.
+            def geometry(bank):
+                return bank.logical, bank.size, bank.alignment
+
+            old = Counter(map(geometry, prior.values()))
+            new = Counter(map(geometry, current.values()))
+            if (not new or old.keys() != new.keys() or any(old[k] * len(current) != new[k] * len(prior) for k in new)
+                    or any(b.location or b.copies != 1 for b in (*prior.values(), *current.values())) or any(
+                        len({(ids[k].size_bytes, ids[k].alignment_bytes)
+                             for k in prior
+                             if geometry(prior[k]) == g}) != 1
+                        for g in old)):
+                raise UnsupportedModelError("alternate_lineage_conflict")
+            remaining = new.copy()
+            for k, bank in prior.items():
+                g = geometry(bank)
+                if remaining[g]:
+                    remaining[g] -= 1
+                else:
+                    self.replaced.add(ids[k].entry_id)
+            for k, bank in current.items():
+                g = geometry(bank)
+                if remaining[g]:
+                    entry = next(ids[n] for n in prior if geometry(prior[n]) == g)
+                    self.extra.append(replace(bank, size=entry.size_bytes, alignment=entry.alignment_bytes))
+                    remaining[g] -= 1
+            return
         shapes = {}
         for key, bank in prior.items():
             entry = ids[key]
@@ -514,7 +651,14 @@ class _Schedule:
                 MemoryEntry(f"cv_bank_{index}", bank.size, lifetime, bank.alignment, multiplicity_kind="fixed",
                             fixed_count=bank.copies, origin=origin))
         scratch = dict(self.scratch)
-        if preload:
+        if self.static_live and not self.tile_sizes and not reserve_vf:
+            live, exchange = self.static_live
+            dma = sum(e.size_bytes * (ub - 1) for e in scope.entries if scope.access[e.entry_id].dma and (
+                scope.access[e.entry_id].marked or e.entry_id in self.static_stores))
+            # The two pipelines can share the same transfer reservation.
+            scratch = {"static_tensor_live": live, "static_transfer": max(dma, exchange if preload else 0)}
+            result = []
+        elif preload:
             scratch["static_prefetch"] = self.static_prefetch
         if reserve_vf:
             scratch["vf_fanout"] = self.vf_reserve
@@ -526,17 +670,94 @@ class _Schedule:
         return tuple(result)
 
 
+def _tiled_narrow_stores(header, body):
+    """Prove a forward contiguous row traversal before allowing a narrower write."""
+    loops = re.findall(r"scf.for (%[\w.$-]+) = (%\w+) to (%\w+) step (%\w+) \{", body)
+    if len(loops) != 2 or body.count("scf.") != 2 or re.search(r"\b(?:cf\.|func\.call|memref\.(?!subview)|async\.)",
+                                                               body):
+        return ()
+    constants = dict(re.findall(r"(%\w+) = arith.constant (\d+) : index", body))
+    (row, r0, rows, rs), (col, c0, cols, cs) = loops
+    if (constants.get(r0), constants.get(c0), constants.get(rs)) != ("0", "0", "1"):
+        return ()
+    height, width, step = (constants.get(x) for x in (rows, cols, cs))
+    if not height or not width or not step or not int(step) or int(width) % int(step):
+        return ()
+    inner = re.split(r"\n\s*}", body.split("scf.for ")[-1], maxsplit=1)[0]
+    args = re.findall(r"(%[\w.$-]+)\s*:", header)
+    uses = Counter(preplan.SSA_TOKEN_RE.findall(body))
+    views = {}
+    for view, base in re.findall(
+            rf"(%[\w.$-]+) = memref.subview (%[\w.$-]+)\[{re.escape(row)}, {re.escape(col)}\] "
+            rf"\[1, {step}\] \[1, 1\]", inner):
+        dtype = re.search(rf"{re.escape(base)}: memref<{height}x{width}x(f32|bf16|f16), #hivm.address_space<ub>>",
+                          header)
+        if dtype and uses[base] == 1 and uses[view] == 2:
+            views[view] = (args.index(base), dtype[1])
+    reads, casts, pairs = [], {}, []
+    for line in inner.splitlines():
+        cast = re.search(rf"(%[\w.$-]+) = arith.truncf .*vector<1x{step}xf32> to vector<1x{step}x(bf16|f16)>", line)
+        if cast:
+            casts[cast[1]] = cast[2]
+        op = re.search(r"vector.transfer_(read|write) (?:(%[\w.$-]+), )?(%[\w.$-]+)\[(%\w+), (%\w+)\]", line)
+        if (not op or op[3] not in views or "permutation_map" in line or "in_bounds = [true, true]" not in line
+                or constants.get(op[4]) != "0" or constants.get(op[5]) != "0"):
+            continue
+        arg, dtype = views[op[3]]
+        if f"vector<1x{step}x{dtype}>" not in line:
+            continue
+        if op[1] == "read" and dtype == "f32":
+            reads.append(arg)
+        elif op[1] == "write" and casts.get(op[2]) == dtype and len(reads) == 1:
+            pairs.append((reads[0], arg))
+    return tuple(pairs) if len(pairs) == 1 else ()
+
+
+def _narrow_stores(function):
+    """Flat VF with all input reads before the FP32 -> FP16/BF16 output."""
+    header, _, body = function.partition("\n")
+    if "scf.for " in body and "arith.truncf" in body:
+        return _tiled_narrow_stores(header, body)
+    if "arith.truncf" not in body or re.search(r"\b(?:scf\.|cf\.|func\.call|memref\.|async\.|permutation_map)", body):
+        return ()
+    args = re.findall(r"(%[\w.$-]+)\s*:", header)
+    reads, casts, pairs = [], {}, []
+    uses = Counter(preplan.SSA_TOKEN_RE.findall(body))
+    for line in body.splitlines():
+        cast = re.search(r"(%[\w.$-]+) = arith.truncf .*vector<(\d+)xf32> to vector<\2x(bf16|f16)>", line)
+        if cast:
+            casts[cast[1]] = cast[3]
+        op = re.search(r"vector.transfer_(read|write) (?:(%[\w.$-]+), )?(%[\w.$-]+)\[([^]]+)\]", line)
+        shape = re.search(r"memref<(\d+)x(f32|bf16|f16), #hivm.address_space<ub>>", line)
+        if not op or not shape or op[3] not in args or uses[op[3]] != 1:
+            continue
+        arg = args.index(op[3])
+        if op[1] == "read" and shape[2] == "f32":
+            reads.append((arg, op[4], shape[1]))
+        elif op[1] == "write" and casts.get(op[2]) == shape[2]:
+            pairs.extend((i, arg) for i, offset, length in reads if (offset, length) == (op[4], shape[1]))
+    return tuple(pairs)
+
+
 class _Scope:
 
-    def __init__(self, fn, front, locs, alignment, vf_pairs):
+    def __init__(self, fn, front, locs, alignment, vf_pairs, narrowing=None, fills=None, binding="unknown"):
         self.name = fn.partition("(")[0]
+        self.reuse_exchange = False
         self.alignment = alignment
         # The preload pass marks CV scopes and coupled exchanges. A
         # standalone vector entry has neither, even with GM loads in loops.
         self.standalone_vector = (not front.mixed and 'mix_mode = "aiv"' in fn.partition("\n")[0]
                                   and "hivm.preload" not in fn and "hivm.tightly_coupled_buffer" not in fn)
         self.outlined_vf = "hivm.vector_function" in fn and "func.call @" in fn
-        self.entries, self.access, groups = preplan._function_entries(fn, alignment, vf_pairs, cv_slots=front.mixed)
+        self.entries, self.access, groups = preplan._function_entries(fn, alignment, vf_pairs, cv_slots=front.mixed,
+                                                                      split_pipeline=binding == "split")
+        self.explicit_pipeline_copies = False
+        self.constant_fills = frozenset(fills or ())
+        lines = fn.splitlines()
+        initial = _initial_selects(lines, self.entries, self.access, groups, fills)
+        self.initial_cross = set().union(*initial)
+        groups = [g for g in groups if g not in initial]
         try:
             self.groups = _vector_groups(groups, self.access)
         except UnsupportedModelError:
@@ -547,8 +768,37 @@ class _Scope:
         else:
             self.ambiguous_groups = False
         self.cross_groups = [g for g in groups if g not in self.groups]
-        lines = fn.splitlines()
+        self.narrowing = []
+        self.paired_dma = []
+        if narrowing or vf_pairs:
+            for point, line in enumerate(lines):
+                call = re.search(r"func.call @([^(]+)\(([^)]*)\).*hivm.vector_function", line)
+                if not call:
+                    continue
+                args = preplan.SSA_TOKEN_RE.findall(call[2])
+                narrow = (narrowing or {}).get(call[1], ())
+                for src, dst in (*narrow, *vf_pairs.get(call[1], ())):
+                    if max(src, dst) >= len(args):
+                        continue
+                    a, b = args[src], args[dst]
+                    if a not in self.access or b not in self.access or args.count(a) != 1 or args.count(b) != 1:
+                        continue
+                    left, right = self.access[a], self.access[b]
+                    if (not left.protected and not right.protected and right.dma == {"store"} and not left.coupled
+                            and not right.coupled and point in left.uses and point in right.uses
+                            and max(left.uses) == point == min(right.uses) and min(left.uses) < point):
+                        if (src, dst) in narrow and not left.dma:
+                            self.narrowing.append((a, b))
+                        # A single bank has no multi_buffer mark. The VF
+                        # read-before-write proof applies to it as well.
+                        # Never infer matching rotation from a one-sided mark.
+                        elif (left.dma == {"load"} and (src, dst) not in narrow and left.loop
+                              and left.loop == right.loop and left.marked == right.marked):
+                            self.paired_dma.append((a, b))
         self.shapes = subblock.shapes(lines, self.access)
+        # A static exchange may feed several UB -> L1 transfers. A global
+        # preload request alone does not duplicate each incoming DMA tile.
+        self.has_exchange = any(f.coupled for f in self.access.values())
         # A scope can return an explicitly buffered value without a direct
         # DMA user. Preserve its observed count instead of assigning the
         # requested automatic DMA multiplicity to a pipeline intermediate.
@@ -556,6 +806,15 @@ class _Scope:
             name
             for name, facts in self.access.items()
             if any(lines[i].strip().startswith("scope.return ") for i in facts.uses)
+        }
+        # A loop-carried accumulator stored after a nested loop is not a
+        # DMA output of each inner iteration. Keep explicit marks authoritative.
+        self.carried_stores = {
+            name
+            for name, facts in self.access.items()
+            if facts.dma == {"store"} and facts.loop and not facts.marked and any(
+                ("scf.while " in lines[i] or "iter_args(" in lines[i])
+                and name in preplan.SSA_TOKEN_RE.findall(lines[i]) and i > facts.loop[0] for i in facts.uses)
         }
         self.locations = {k: _location(lines[f.definition], locs) for k, f in self.access.items()}
         # Reserve the UB source of an asynchronous UB -> L1 transfer,
@@ -602,6 +861,22 @@ class _Scope:
                 self.selects.update(dict.fromkeys(group, group))
         self.banks = set().union(*self.groups)
 
+    def _owns_pipeline_copies(self, capacity):
+        # Infer independent pipeline ownership only when the observed
+        # rotation fits even without reuse. Count aligned physical banks.
+        if not self.cross_groups:
+            return False
+        align = self.alignment
+        footprint = sum(((e.size_bytes + align - 1) // align) * align * e.fixed_count for e in self.entries)
+        if footprint > capacity:
+            return False
+        # A vector selector above disjoint UB->L1 loops cannot prove
+        # ownership of the DMA buffers inside those independent loops.
+        transfers = {self.access[k].loop for k in self.to_l1 if self.access[k].loop}
+        if self.banks and transfers:
+            return max(start for start, _ in transfers) <= min(end for _, end in transfers)
+        return True
+
     def project(self, source, requested, mixed, schedule=None):
         old_cv, old_ub, old_pre, old_vf = source
         cv, ub, pre, vf = requested
@@ -633,6 +908,10 @@ class _Scope:
 
         removed = set()
         projected = []
+        # Static coupled pipelines with a UB->L1 transfer already have
+        # transport buffers. Require a local preload mark to double them.
+        local_only = mixed and not old_cv[0] and self.to_l1 and self.has_exchange
+        effective_preload = False
         for entry in self.entries:
             name = entry.entry_id
             facts = self.access[name]
@@ -660,8 +939,13 @@ class _Scope:
             # The same destination may serve the pipeline, DMA and prefetch.
             # A selected bank is already materialized. Do not replicate it.
             if not facts.coupled and name not in self.banks:
-                preloadable = not self.standalone_vector and "load" in facts.dma
+                preloadable = (not self.standalone_vector and "load" in facts.dma
+                               and (not local_only or facts.preload_local)
+                               and not (facts.after_exchange and not facts.preload_local and not old_cv[0]
+                                        and not self.groups and not self.cross_groups)
+                               and not (schedule and schedule.pipeline_loads and name not in schedule.tile_sizes))
                 preload = not active and pre and preloadable
+                effective_preload |= preload
                 old_preload = not (mixed and old_cv[0]) and old_pre and preloadable
                 static_store = schedule and name in schedule.static_stores
                 # A rebuilt static row tile does not inherit the dynamic
@@ -669,7 +953,16 @@ class _Scope:
                 reset_dma = (schedule and name in schedule.tile_sizes and old_cv[0] and not active
                              and facts.dma == {"load"} and facts.marked and not facts.protected
                              and not entry.alias_group and count == 2 and old_ub == 1)
-                if ub != old_ub or preload != old_preload or static_store or reset_dma:
+                if (name in self.scope_returns and facts.preload_local and old_pre and not pre and not active
+                        and not old_cv[0] and count > 1 and not entry.alias_group and not facts.protected):
+                    count -= 1
+                    origin = "scope_return"
+                release_load = (active and old_cv[0] and not self.explicit_pipeline_copies and ub == 1 and self.cross
+                                and facts.marked and facts.dma == {"load"} and count == 2 and schedule
+                                and ((not self.banks and schedule.extra) or
+                                     (schedule.binding == "split" and self.cross_groups and len(self.to_l1) > 1))
+                                and not facts.protected and not entry.alias_group)
+                if ub != old_ub or preload != old_preload or static_store or reset_dma or release_load:
                     if facts.marked and not facts.dma and ub != old_ub:
                         if name not in self.scope_returns:
                             raise UnsupportedModelError("unclassified_multibuffer")
@@ -678,12 +971,14 @@ class _Scope:
                         # Pipeline DMA may already have the target count
                         # even when automatic buffering was disabled.
                         realized = mixed and old_cv[0] and self.cross and count == ub
-                        if facts.marked and not (realized or reset_dma) and count not in (1, old_ub,
-                                                                                          2 if old_preload else 1):
+                        if facts.marked and not (realized or reset_dma
+                                                 or release_load) and count not in (1, old_ub, 2 if old_preload else 1):
                             raise UnsupportedModelError("unclassified_multiplicity")
                         eligible = facts.marked or (facts.loop and old_ub == 1) or static_store
+                        if mixed and not schedule and name in self.carried_stores:
+                            eligible = False
                         count = max(ub if eligible else 1, 2 if preload else 1)
-                        if active and self.cross and facts.marked:
+                        if active and self.cross and facts.marked and not release_load:
                             # An explicit pipeline copy can survive disabling
                             # the automatic multi-buffer pass.
                             count = max(count, entry.fixed_count)
@@ -704,7 +999,59 @@ class _Scope:
             projected.append(replace(entry, lifetimes=(interval, ), fixed_count=count, origin=origin))
         if schedule:
             projected = schedule.apply(self, projected, requested, reserve_vf)
+        if self.narrowing and not active and not schedule and vf == old_vf:
+            by_id = {e.entry_id: e for e in projected}
+            for a, b in self.narrowing:
+                left, right = by_id[a], by_id[b]
+                chain = [e for e in projected if left.alias_group and e.alias_group == left.alias_group]
+                if (left.fixed_count == right.fixed_count == 1 and not right.alias_group
+                        and all(e.fixed_count == 1 and e.lifetimes[0].end <= left.lifetimes[0].end
+                                for e in chain) and left.size_bytes == 2 * right.size_bytes
+                        and left.lifetimes[0].end == right.lifetimes[0].start):
+                    group = left.alias_group or a
+                    by_id[a] = replace(left, alias_group=group)
+                    by_id[b] = replace(right, size_bytes=left.size_bytes, alias_group=group, origin="vf_narrow_store")
+            projected = tuple(by_id.values())
+        if (self.reuse_exchange and mixed and not active and not old_cv[0] and not schedule
+                and (not pre or (local_only and not effective_preload))):
+            projected = self._consume_exchange(projected)
         return tuple(projected), tuple(sorted(removed))
+
+    def _consume_exchange(self, entries):
+        # A static one-shot producer/consumer handoff can become the head
+        # of a local VF storage chain. Never rebind a rotating exchange,
+        # a DMA destination or the middle of an existing chain.
+        if self.groups or self.cross_groups or not self.name.endswith("_mix_aiv"):
+            return entries
+        by_id = {e.entry_id: e for e in entries}
+        for e in entries:
+            f = self.access[e.entry_id]
+            if (not f.coupled or f.marked or f.protected or f.dma or e.alias_group or e.fixed_count != 1
+                    or len(f.uses) != 1 or f.vf != [(min(f.uses), "read")]):
+                continue
+            point = min(f.uses)
+            outputs = []
+            for site, name in f.vf_targets:
+                if site != point or name not in by_id:
+                    continue
+                item = by_id[name]
+                out = self.access[item.entry_id]
+                if (not out.dma and not out.coupled and not out.protected and not out.marked and out.loop == f.loop
+                        and item.fixed_count == 1 and item.size_bytes == e.size_bytes and (point, "write") in out.vf
+                        and min(out.uses) == point and not out.pipeline_alias
+                        and item.alias_group in (None, item.entry_id)):
+                    outputs.append(item)
+            if len(outputs) != 1:
+                continue
+            target, = outputs
+            key = target.entry_id
+            peers = [other for other in by_id.values() if other.alias_group == key]
+            if any(self.access[p.entry_id].coupled or self.access[p.entry_id].dma or self.access[p.entry_id].protected
+                   or p.fixed_count != 1 for p in peers):
+                continue
+            by_id[e.entry_id] = replace(e, alias_group=key)
+            by_id[key] = replace(target, alias_group=key, origin="exchange_consumer")
+        return tuple(by_id.values())
 
 
 class _Baseline:
@@ -722,6 +1069,7 @@ class _Baseline:
         self.ir = failure.ir
         self.layout = None
         self.capacity = failure.capacity
+        self.reuse_exchange = not failure.options.get("disable_tightly_coupled_buffer_reuse", False)
         self.key = _key(failure.options)
         self.binding = subblock.baseline_route(failure.preplan)
         self.front = _Front(failure.ir, hardware.alignment_bytes)
@@ -740,9 +1088,13 @@ class _Baseline:
             if "vector.transfer_write" in fn
         }
         locs = _locations(failure.preplan)
+        narrowing = {fn.partition("(")[0]: pairs for fn in functions if (pairs := _narrow_stores(fn))}
+        fills = {fn.partition("(")[0] for fn in functions if _constant_fill(fn)}
         self.scopes = []
         for fn in functions:
-            scope = _Scope(fn, self.front, locs, hardware.alignment_bytes, vf_pairs)
+            scope = _Scope(fn, self.front, locs, hardware.alignment_bytes, vf_pairs, narrowing, fills, self.binding)
+            scope.explicit_pipeline_copies = self.key[0][0] and scope._owns_pipeline_copies(self.capacity)
+            scope.reuse_exchange = self.reuse_exchange
             if scope.entries:
                 self.scopes.append(scope)
                 self.front.mixed |= any(f.coupled for f in scope.access.values())
@@ -768,6 +1120,18 @@ class _Baseline:
             for scope in self.scopes
         }
         binding = self.binding
+        if self.binding == "split" and self.layout and not active and len(self.scopes) == 2:
+            vector = next(s for s in self.scopes if s.name.endswith("_mix_aiv"))
+            cube = next(s for s in self.scopes if s.name.endswith("_mix_aic"))
+            vs = schedules[vector.name]
+            if vs.static_live:
+                # The two halves refer to the same exchanges. The cube may
+                # lack selectors, but cannot retain slots removed on AIV.
+                removed = {vector.access[k].coupled for k in vs.replaced & vector.cross}
+                schedules[cube.name].replaced.update(k for k in cube.cross if cube.access[k].coupled in removed)
+        else:
+            for schedule in schedules.values():
+                schedule.static_live = None
         if self.binding == "reverted" and self.layout and not active and len(self.scopes) == 2:
             vector = next(s for s in self.scopes if s.name.endswith("_mix_aiv"))
             cube = next(s for s in self.scopes if s.name.endswith("_mix_aic"))
@@ -846,6 +1210,22 @@ class _Baseline:
                     return layout, staged
         if plan.predicted_peak_bytes is None or plan.predicted_peak_bytes <= self.capacity:
             return entries, plan
+        if scope.paired_dma and scope.standalone_vector:
+            # At capacity pressure equal-depth load/store banks can use
+            # matching slots when the VF proved same-index read-before-write.
+            by_id = {e.entry_id: e for e in entries}
+            for src, dst in scope.paired_dma:
+                left, right = by_id.get(src), by_id.get(dst)
+                if (left and right and (left.fixed_count == 1 or scope.access[src].marked) and not left.alias_group
+                        and not right.alias_group and left.size_bytes == right.size_bytes
+                        and left.fixed_count == right.fixed_count >= 1
+                        and left.lifetimes[0].end == right.lifetimes[0].start):
+                    by_id[src] = replace(left, alias_group=src)
+                    by_id[dst] = replace(right, alias_group=src, origin="vf_dma_reuse")
+            entries = tuple(by_id.values())
+            plan = place(entries)
+            if plan.predicted_peak_bytes is None or plan.predicted_peak_bytes <= self.capacity:
+                return entries, plan
         # Approximate the multi-level fallback after non-stalling placement
         # fails. Relax only model-added loop padding, first for local copies,
         # then for stores, finally for incoming DMA. Keep original liveness.
@@ -882,18 +1262,91 @@ class _Baseline:
                 plan = place(entries)
                 if plan.predicted_peak_bytes is None or plan.predicted_peak_bytes <= self.capacity:
                     break
+        if (scope.cross_groups and scope.name.endswith("_mix_aiv") and plan.predicted_peak_bytes is not None
+                and plan.predicted_peak_bytes > self.capacity):
+            # Under pressure, try serial DMA before exchange reuse. A
+            # speculative second copy of an entire loop-carried output is
+            # unnecessary when its peer already occupies that storage.
+            compact = []
+            for entry in entries:
+                facts = scope.access.get(entry.entry_id)
+                carried = (facts and facts.dma == {"store"} and facts.pipeline_alias == entry.entry_id
+                           and entry.alias_group == entry.entry_id and not facts.marked
+                           and original[entry.entry_id].fixed_count == 1)
+                if (facts and facts.dma and facts.loop and not facts.protected and (not entry.alias_group or carried)
+                        and entry.origin == "dma" and entry.fixed_count == 2):
+                    entry = replace(entry, fixed_count=1, origin="serialized_dma")
+                compact.append(entry)
+            if compact != list(entries):
+                entries = tuple(compact)
+                plan = plan_lite(entries, multibuffer_num=1, ub_capacity_bytes=self.capacity,
+                                 entry_graph_complete=False)
+                if (self.binding == "reverted" and self.reuse_exchange and plan.predicted_peak_bytes is not None
+                        and plan.predicted_peak_bytes > self.capacity):
+                    groups = self._rotating_exchanges(scope, entries)
+                    if groups:
+                        entries = tuple(
+                            replace(e, alias_group=groups[e.entry_id], origin="rotating_exchange") if e.entry_id in
+                            groups else e for e in entries)
+                        plan = place(entries)
         return entries, plan
+
+    @staticmethod
+    def _rotating_exchanges(scope, entries):
+        # Only the original mutually selected slots can share storage.
+        # New banks and unrelated allocations of equal size stay distinct.
+        by_name = {e.entry_id: e for e in entries}
+        aliases = {}
+        for group in scope.cross_groups:
+            if not group <= by_name.keys() or not _family_key(entries, group):
+                continue
+            if any(by_name[k].fixed_count != 1 or by_name[k].alias_group or scope.access[k].protected
+                   or by_name[k].origin != "observed" for k in group):
+                continue
+            aliases.update(dict.fromkeys(group, min(group)))
+        return aliases
+
+    def _static_preload(self, key):
+        # Static CV may represent one exchange per ID without the explicit
+        # selector families used by DynamicCV. Require matching loop-local
+        # endpoints in both scopes before reserving a second producer slot.
+        if (self.key[0][0] or key[0][0] or self.key[2] or not key[2] or len(self.scopes) != 2):
+            return False
+        cube, vector = self.scopes
+        if not cube.name.endswith("_mix_aic") or not vector.name.endswith("_mix_aiv"):
+            return False
+
+        def slots(scope):
+            ids = set()
+            for entry in scope.entries:
+                facts = scope.access[entry.entry_id]
+                if not facts.coupled:
+                    continue
+                if (facts.coupled in ids or not facts.loop or facts.marked or facts.protected or entry.fixed_count != 1
+                        or entry.alias_group):
+                    return set()
+                ids.add(facts.coupled)
+            return ids
+
+        ids = slots(cube)
+        return bool(ids) and len(ids) == len(cube.entries) and ids == slots(vector)
 
     def forecast(self, key, explain, schedules=None):
         peak = 0
         trace = []
+        first_failure = None
+        static_preload = not schedules and self._static_preload(key)
         for scope in self.scopes:
             schedule = schedules[scope.name] if schedules else None
             entries, removed = scope.project(self.key, key, self.front.mixed, schedule)
+            if static_preload and scope is self.scopes[0]:
+                entries = tuple(
+                    replace(e, fixed_count=2, origin="preload_exchange", lifetimes=(LifeInterval(
+                        *scope.access[e.entry_id].loop), )) for e in entries)
             # Transfer placement only for a contraction of the observed
             # graph. New scratch/TCB objects lack comparable live intervals.
             project = False
-            if schedule and not schedule.tile_sizes and removed and len(self.scopes) == 2 and all(
+            if schedule and key[0][0] and not schedule.tile_sizes and removed and len(self.scopes) == 2 and all(
                     e.entry_id in scope.access for e in entries):
                 if scope.name not in self.pressure:
                     original = plan_lite(scope.entries, multibuffer_num=1, ub_capacity_bytes=self.capacity,
@@ -907,6 +1360,15 @@ class _Baseline:
             if plan.predicted_peak_bytes is None:
                 raise UnsupportedModelError("placement_failed")
             peak = max(peak, plan.predicted_peak_bytes)
+            # In a preloaded static layout the Cube plans both exchange
+            # copies before the vector function. A failing planner reports
+            # the first unsatisfied scope, not a later hypothetical peak.
+            if (static_preload and scope is self.scopes[0] and plan.predicted_peak_bytes > self.capacity):
+                first_failure = plan.predicted_peak_bytes
+            elif (schedule and not key[0][0] and key[2] and scope is self.scopes[0] and scope.name.endswith("_mix_aic")
+                  and plan.predicted_peak_bytes > self.capacity and len(self.scopes) == 2
+                  and self.scopes[1].cross_groups and all(e.origin == "collapsed_cv_bank" for e in entries)):
+                first_failure = plan.predicted_peak_bytes
             if explain:
                 trace.append(
                     dict(
@@ -917,14 +1379,47 @@ class _Baseline:
                                  coupled=v.coupled, vf=v.vf, uses=sorted(v.uses))
                             for k, v in scope.access.items()
                         }))
+        binding = next(iter(schedules.values())).binding if schedules else self.binding
+        if first_failure is not None:
+            return Forecast(first_failure, "preload_exchange_overflow", self.index, tuple(trace), binding)
         if schedules:
-            binding = next(iter(schedules.values())).binding
             if key[3] != self.key[3] and any(s.vf_reserve is not None for s in schedules.values()):
                 return Forecast(peak, "alternate_cv_vf_estimate", self.index, tuple(trace), binding)
             reason = "subblock_row_projection" if binding == "split" and self.binding == "reverted" else "alternate_cv_projection"
             return Forecast(peak, reason, self.index, tuple(trace), binding)
         return Forecast(peak, "absolute_projection" if key != self.key else "absolute_baseline", self.index,
                         tuple(trace), self.binding)
+
+
+def _matches_static_revert(static, reverted):
+    """Compare the full TTAdapter, ignoring only stale DynamicCV module options."""
+    header = re.search(r"^ *module attributes \{(.*?)\} \{", reverted, re.MULTILINE | re.DOTALL)
+    if not header:
+        return False
+    attrs = header.group(1)
+    marker = r", ssbuffer\.insertionOptimization(?=,|$)"
+    if not re.search(marker, attrs):
+        return False
+    # Both layouts can carry insertionOptimization. Keep it when dropping the slot requests.
+    slots = r", ssbuffer\.(?:inter_core|intra|load_store)_buf_count = [123] : i32(?=,|$)"
+    normalized = re.sub(slots, "", attrs)
+    if normalized == attrs and "ssbuffer.insertionOptimization" not in static:
+        # Older dumps only added the marker on the reverted side.
+        normalized = re.sub(marker, "", attrs, count=1)
+    return static.strip() == (reverted[:header.start(1)] + normalized + reverted[header.end(1):]).strip()
+
+
+def _vector_revert_matches(static, lowered, cv):
+    """Accept only the exact inactive request emitted by TA on a standalone AIV."""
+    if not lowered or lowered[1] is not False or not lowered[0] or not cv[0]:
+        return False
+    _, vec, cross, gm, _ = cv
+    stale = (f", ssbuffer.insertionOptimization, ssbuffer.inter_core_buf_count = {cross} : i32"
+             f", ssbuffer.intra_buf_count = {vec} : i32, ssbuffer.load_store_buf_count = {gm} : i32")
+    header, _, body = lowered[0].strip().partition("\n")
+    if not header.startswith("module attributes {") or not header.endswith(stale + "} {"):
+        return False
+    return static.strip() == header.replace(stale, "", 1) + "\n" + body
 
 
 class Baselines:
@@ -954,6 +1449,16 @@ class Baselines:
         self.layouts = {}
         self.schedules = {}
 
+    def verify_vector_revert(self, cv, lower):
+        if len(self.models) != 1 or self.models[0].key[0] != (False, ):
+            return False
+        model = self.models[0]
+        if len(model.scopes) != 1 or not model.scopes[0].standalone_vector:
+            return False
+        opts = {k: self.source[k] for k in (STAGES, AUTO, MODE, PRELOAD, VF) if self.source.get(k) is not None}
+        opts.update(zip((DYNAMIC, *SLOTS, OUTER), cv))
+        return _vector_revert_matches(model.ir, lower(opts), cv)
+
     def _prepare(self, cv):
         if cv in self.layouts:
             return self.layouts[cv]
@@ -973,10 +1478,7 @@ class Baselines:
                 # Never borrow a static prediction on the flag alone.
                 if cv[0] and data[1] is False and "ssbuffer.insertionOptimization" in data[0]:
                     static, _ = self._prepare((False, ))
-                    pattern = (r", ssbuffer\.(?:insertionOptimization|"
-                               r"(?:inter_core|intra|load_store)_buf_count = \d+ : i32)(?=[,}])")
-                    stripped = re.sub(pattern, "", data[0])
-                    if static and static.strip() == stripped.strip():
+                    if static and _matches_static_revert(static, data[0]):
                         self.reverted.add(cv)
                         result = (static, None)
             else:

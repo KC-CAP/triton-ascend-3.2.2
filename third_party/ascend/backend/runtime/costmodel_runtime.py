@@ -5,6 +5,8 @@ import json
 import math
 import os
 import re
+import tempfile
+import time
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -257,7 +259,39 @@ def costmodel_compile_params(options):
         if value is not None)
 
 
-def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, *, adapter_only=False):
+def _adapter_ttir(source, options, target, context, ir, build, cache):
+    """A CV schedule changes TTAdapter, not normalized TTIR. Clone before lowering."""
+    if (cache is None or getattr(options, "debug", False) or getattr(options, "instrumentation_mode", None)
+            or getattr(options, "enable_tla_mode", False) or getattr(options, "block_batching_factor", 1) != 1):
+        return build()
+    # Rebind every request first. A heuristic may have changed constants,
+    # pointer attributes, or unrelated compilation settings.
+    layout = {
+        "enable_dynamic_cv_pipeline", "enable_outer_main_loop", "buf_slot_num_of_veccore", "buf_slot_num_of_crosscore",
+        "buf_slot_num_of_gm"
+    }
+    key = (source.hash(), target, {k: v for k, v in vars(options).items() if k not in layout})
+    if cache.get("key") == key:
+        try:
+            module = ir.parse_mlir_module(cache["path"], context)
+            module.context = context
+            cache["hits"] += 1
+            return module
+        except (OSError, RuntimeError, ValueError):
+            cache["key"] = None
+    module = build()
+    if "path" not in cache:
+        try:
+            directory = cache["stack"].enter_context(tempfile.TemporaryDirectory(prefix="triton-ub-"))
+            path = Path(directory) / "seed.ttir"
+            path.write_text(str(module), encoding="utf-8")
+            cache.update(key=key, path=str(path), hits=0)
+        except OSError:
+            pass  # An unwritable temp directory must not disable the baseline.
+    return module
+
+
+def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, *, adapter_only=False, ttir_cache=None):
     """Stop at TTIR for scoring or at the requested CV layout for UB."""
     from triton import knobs
     from triton._C.libtriton import ir
@@ -291,12 +325,16 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, *, adap
     context = ir.context()
     ir.load_dialects(context)
     backend.load_dialects(context)
-    module = source.make_ir(target, options, backend.get_codegen_implementation(options), backend.get_module_map(),
-                            context)
     stages = {}
     backend.add_stages(stages, options, source.language)
     metadata = {**vars(options), "target": target}
-    module = stages["ttir"](module, metadata)
+
+    def build():
+        module = source.make_ir(target, options, backend.get_codegen_implementation(options), backend.get_module_map(),
+                                context)
+        return stages["ttir"](module, metadata)
+
+    module = _adapter_ttir(source, options, target, context, ir, build, ttir_cache) if adapter_only else build()
     if adapter_only:
         # The DynamicCV pass may revert its request in metadata.
         text = stages["ttadapter"](module, metadata)
@@ -332,16 +370,21 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, *, adap
     }
 
 
-def score_rescue_configs(fn, base, named_args, launch, candidates, policy, summary):
+def score_rescue_configs(fn, base, named_args, launch, candidates, policy, summary, *, costs=None):
     """Specialize TTIR once per tiling. Score each distinct scheduling input once."""
+    start = time.perf_counter()
     try:
         item = _materialize_costmodel_input(fn, base, named_args, launch)
         profile = resolve_autotune_hardware_config(item["arch"], policy.get("hardware_config", ""))
     except Exception as error:
         _warn_costmodel(f"TTIR timing unavailable for {base}: {error}")
         return {}, {}
+    finally:
+        if costs is not None and candidates:
+            costs[candidates[0]]["ttir_seconds"] = time.perf_counter() - start
     scores, keys, cache = {}, {}, {}
     for config in candidates:
+        started = time.perf_counter()
         options = {**item["options"], **config.kwargs, "num_stages": config.num_stages}
         params = costmodel_compile_params(SimpleNamespace(**options))
         keys[config] = (base, params)
@@ -350,6 +393,8 @@ def score_rescue_configs(fn, base, named_args, launch, candidates, policy, summa
             _, latency = costmodel_bench(dict(item, config=config, hardware_config=profile, compile_params=params))
             cache[params] = latency
         latency = cache[params]
+        if costs is not None:
+            costs[config]["score_seconds"] = time.perf_counter() - started
         if math.isfinite(latency) and latency > 0:
             scores[config] = latency
     if not scores:

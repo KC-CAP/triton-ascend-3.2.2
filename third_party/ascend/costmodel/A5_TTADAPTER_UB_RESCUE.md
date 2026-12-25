@@ -1,8 +1,8 @@
 # A5 UB 建模方案与自动寻优
 
-Ascend 950PR · 运行时设计与离线验证 · PR #10
+Ascend 950PR · 运行时设计与离线验证
 
-**原始配置有一条能够正常执行，就沿用原来的寻优流程。全部原始配置都因 UB 超限失败时，TA 才取原有 tiling 与三类编译特性的默认档位做笛卡尔积，用规划前 HIVM 和同一次编译的 TTAdapter 估算 UB，用 TTIR 预测耗时。默认只送编有明确预测且不超过容量的扩增候选，成功的候选由原有 do_bench 测速。** 不需要在算子中设置 costmodel 策略。20% 为离线精度目标。运行时已启用预算筛选，新增的 VF 划分重放与 VfSimulator 检查仅用于离线分析。
+**原始配置有一条能够正常执行，就沿用原来的寻优流程。全部原始配置都因 UB 超限失败时，TA 才取原有 tiling 与三类编译特性的默认档位做笛卡尔积，用规划前 HIVM 和同一次编译的 TTAdapter 估算 UB，用 TTIR 预测耗时。默认只送编有明确预测且不超过容量的扩增候选，成功的候选由原有 do_bench 测速。** 不需要在算子中设置 costmodel 策略。20% 为离线精度目标。运行时可用同布局的 VF 重放结果筛选候选。VfSimulator 指令检查只用于离线分析。详见 [VF 融合建模原理与示例](A5_VF_UB_MODEL.md)。
 
 ## 1. 触发与数据流
 
@@ -10,7 +10,7 @@ Ascend 950PR · 运行时设计与离线验证 · PR #10
 flowchart TD
     A["原始配置，保留用户的常规寻优流程"] --> B{"是否全部确认 UB overflow"}
     B -->|否| C["正常执行或保留原始错误"]
-    B -->|是| D["收集同次编译的 TTAdapter、规划前 HIVM 和容量"]
+    B -->|是| D["采集 TTAdapter、规划前 HIVM、容量及可用的 VF 前快照"]
     D --> P["按每组最小 requires − available 升序排列，取下一组 tiling"]
     P --> E["当前 tiling × MultiBuffer × CV Pipeline × VF Fusion"]
     E --> F["按 55 种 CV 请求复用或生成 TTAdapter，分别对照原始双 IR"]
@@ -19,7 +19,7 @@ flowchart TD
     H --> I["记录预测字节、硬件容量和超限标记"]
     I --> U{"存在预测值不超过容量的候选"}
     U -->|否| Q
-    U -->|是| J["仅预算内候选进入可选性能评分"]
+    U -->|是| J["验证静态等价性，仅预算内的独立代表进入可选性能评分"]
     J --> K["继续限制 NPUIR 的 UB 回退，送编预算内候选"]
     K --> L["编译成功的候选交给 do_bench"]
     L -->|首轮无有效计时且有后备项| O["只尝试本组预算内的性能后备项"]
@@ -40,7 +40,7 @@ flowchart TD
 
 | 阶段 | NPUIR 行为 | TA 行为 |
 |---|---|---|
-| 原始池试编译 | A5 的 bishengir-compile 支持时下发 `--enable-tuning-mode=true`，让原始 UB 溢出返回调优器 | 采集规划前 IR 和首次 UB 报错。单条、串行、多线程均以实际进入测试的原始配置为准。与常规编译隔离缓存 |
+| 原始池试编译 | A5 的 bishengir-compile 支持时下发 `--enable-tuning-mode=true`，让原始 UB 溢出返回调优器 | 采集规划前 IR、可用的 VF 前快照和首次 UB 报错。单条、串行、多线程均以实际进入测试的原始配置为准。与常规编译隔离缓存 |
 | 判定是否扩增 | 不再逐条关闭特性重试 | 只有全部记录都有明确的 UB 溢出字节诊断才扩增。混入普通错误、已有成功或仅测速失败均不触发 |
 | 扩增建模 | 最多补至 TTAdapter，不调用候选 NPUIR | 记录全部预测。开启 UB 时，预测超限、容量冲突及未知均不送编。预算内为空就切换下一 tiling |
 | 预算内候选试编译和测速 | 继续下发 `--enable-tuning-mode=true`，限制原生 UB 回退，不重复采集规划前 IR | 编译失败直接淘汰，不能换档后参加 do_bench。该组无有效计时时尝试下一 tiling，不递归扩增 |
@@ -89,7 +89,7 @@ TA 侧关闭 1 档，开启 3×3×3×2=54 档，合计 55 种结构。乘以预�
 
 一组 tiling 产生 **19 × 110 × 3 = 6,270** 个逻辑请求。实际尝试 N 组 tiling 才会产生 6,270N 个请求。请求数不等于实际编译次数。既不按历史误差调权，也不预选某些“优先档”。同一 TA 结构下 19×2×3=114 个后端请求共用结构分析。
 
-以固定 tiling 为例，直接枚举当前生成器并分别按两个模型的输入分组，得到下表。分组用于复用计算，不会删除编译请求。
+以固定 tiling 为例，直接枚举当前生成器并分别按两个模型的输入分组，得到下表。模型复用保留每个请求的记录。对于可证明静态等价的独立向量核，评分和试编译只执行代表项，其他项记录 `shared_with`。
 
 | 统计对象 | 数量 | 计算依据 |
 |---|---:|---|
@@ -109,20 +109,20 @@ TA 侧关闭 1 档，开启 3×3×3×2=54 档，合计 55 种结构。乘以预�
 
 ### 3.1 两份 IR 各自负责什么
 
-原始 A5 寻优启用 UB 时，[采集模块](../backend/ub_capture.py) 通过后端已有的帮助信息检查打印选项。在同次编译中临时打印 PlanMemory 输入，按模块、UB 分配、对应溢出诊断及重试迹象筛选。只接受同一输出流中紧接溢出证据的本地快照。编译器拒绝提供足够证据时保留未知。成功请求不将快照写入寻优结果。打印和关闭编译器内部并行可能增加原始候选开销，需在 A5 冷缓存对照测量。
+原始 A5 寻优启用 UB 时，[采集模块](../backend/ub_capture.py) 通过后端已有的帮助信息检查打印选项。在同次编译中临时打印 PlanMemory 输入及可用的 VF 融合前模块，按模块、UB 分配、对应溢出诊断及重试迹象筛选。优先关联同一输出流中紧接溢出证据的本地快照。若明确指向本地规划失败但缺少 UB 正文，满足诊断约束时可用配套工具单独重放原始失败的规划 Pass。编译器拒绝提供足够证据时保留未知。成功请求不将快照写入寻优结果。打印和关闭编译器内部并行可能增加原始候选开销，需在 A5 冷缓存对照测量。
 
-[规划前解析](ub/preplan.py) 读取设备规格、显式 UB 分配、对齐、视图、循环携带关系、搬运和多缓冲标记。每个函数单独规划。对可解析的混合核，按流水开关、核内槽、跨核槽、GM 槽和外循环组成 55 个请求键，关闭流水时忽略槽和外循环。原始记录已提供的结构直接复用。缺失的每个请求仅生成一次 TTAdapter，复用给 114 个后端组合，转换失败同样缓存。单个标准基线通常额外生成 54 份，建模不补编 NPUIR。非混合核、UB 关闭、缺失可用双 IR 时不补转。前端回退时仅在清理已知请求属性后与静态 IR 完全匹配才沿用关闭路径，其他不符的请求返回未知。
+[规划前解析](ub/preplan.py) 读取设备规格、显式 UB 分配、对齐、视图、循环携带关系、搬运和多缓冲标记。每个函数单独规划。对可解析的混合核，按流水开关、核内槽、跨核槽、GM 槽和外循环组成 55 个请求键，关闭流水时忽略槽和外循环。原始记录已提供的结构直接复用。缺失的每个请求仅生成一次 TTAdapter，复用给 114 个后端组合，转换失败同样缓存。单个标准混合核基线通常额外生成 54 份。独立向量核仅在满足静态布局核验条件时按需补转。UB 关闭或缺少可用双 IR 时跳过补转。若前端回退，需核对请求属性与实际静态结构。模型可另行重放 VF 相关的部分后端 Pass，无需逐候选执行到 PlanMemory。
 
 ### 3.2 三类特性如何共同改变缓冲区
 
-[双 IR 模型](ub/dual_ir.py) 先按 CV 结构、VF 档位、UB 份数及预取状态选择匹配的基线。优先使用同一结构，记录基线编号，同级可用基线给出不同峰值时返回 `baseline_conflict`。同一候选的各项变化作用于同一张对象图，最后只排布一次。编译器报告的 `requires` 用于确认溢出、选择 tiling 和诊断，不参与绝对峰值计算。
+[双 IR 模型](ub/dual_ir.py) 先按 CV 结构、VF 档位、UB 份数及预取状态选择匹配的基线。优先使用同一结构，记录基线编号，同级可用基线给出不同峰值时返回 `baseline_conflict`。同一候选的各项变化作用于同一张对象图，按每种布局重新排布。编译器报告的 `requires` 用于确认溢出、选择 tiling 和诊断，不参与绝对峰值计算。
 
 | 特性 | 从哪里识别 | 如何估算 | 不能直接推断的情况 |
 |---|---|---|---|
 | MultiBuffer | 规划前 HIVM 的显式副本、搬运方向、循环及受保护对象 | 按对象确定份数。自动 2、3 档在当前模型中都按开启处理。显式模式取 UB 层份数。已展开的流水槽避免再次加倍 | 非搬运对象的复制来源不明，或者标记与原始份数冲突。GM、L1、L0C 的容量不直接计入 UB |
 | CV Pipeline | TTAdapter 的选择链、紧耦合对象和循环结构，结合规划前的分核几何 | 按核内槽组、跨核耦合标记和对象形状匹配，重建槽位与存活区间。GM 槽、outer 通过生成的结构间接影响 UB | 请求的槽数可能与实际物化数不同。无法唯一匹配新增对象、跨核交换或函数时保留未知 |
 | 预取及多缓冲联动 | 非动态流水路径上可预取的 DMA load、既有多缓冲标记 | 在模型支持的同一目标上取复制与预取所需份数的较大值。动态流水已实现的副本单独处理 | 不能假定每个 load 都预取，也不能对所有对象统一翻倍 |
-| VF Fusion | 基线 VF 形参、读写、外部消费者与可见的中间量 | 同档保留边界。切换到 ub-aware-op 时，尝试消除证据充分的内部中间量。跨结构有临时空间依据时可给出 `alternate_cv_vf_estimate` | 当前 RegBase 路径的 all-op 可绕过融合 Pass。拆分或临时空间无法重建时返回 `vf_partition_unknown`。没有全局最省 UB 的固定档位 |
+| VF Fusion | 同布局 VF 前快照、规划前 VF 调用、读写及外部消费者 | 同档沿用基线。切换档位可重放融合与向量化，识别私有中间量、宽窄写回和临时量，再按生命周期重新排布。跨结构有临时空间依据时可给出 `alternate_cv_vf_estimate` | all-op 可能绕过早期融合。缺少可用映射时保留基础预测或未知。没有全局最省 UB 的固定档位 |
 
 例如一个 32 KiB 的数据块已由流水生成两个槽，开启普通双缓冲并不自动把这两个槽变为四个。若同一缓冲还用于预取，应先判断请求是否复用同一目标。只有确定额外实体及存活范围后，模型才增加占用。此处的对象大小仅用于解释规则。
 
@@ -155,17 +155,21 @@ TA 侧关闭 1 档，开启 3×3×3×2=54 档，合计 55 种结构。乘以预�
 | `tuner.ub_rescue_results[config]` | 候选和基线编号 candidate_id、baseline_id，子块绑定 subblock_binding，原因 reason，绝对预测 predicted_bytes（兼容字段 direct_bytes 同值）、容量 capacity_bytes、预测超限 predicted_over、放行 ub_eligible、预测耗时 predicted_us 和尝试标记 attempted |
 | `tuner.configs_timings` 与 `best_config` | 成功测速的实测结果与最终选中配置 |
 
+`reason` 和 `vf_status` 说明预测依据。`prediction_seconds` 包含按需补转的 `adapter_seconds`、VF 处理的 `vf_seconds` 和其余 `ub_seconds`。`model_total_seconds` 另含 TTIR 准备和评分。`vendor_seconds` 单列实际后端调用，未调用时为空。共享计算计在首次执行的候选上。原始试编译另看 `tuner.ub_original_costs`。离线为核对真值逐项运行到 PlanMemory 的耗时不计入建模。
+
 默认每批最多 64 项，保持枚举顺序。调低比例时可用 `prune_configs_by={"costmodel": {"top_k": 0.5}}`。浮点数表示有效评分候选比例，整数表示数量。相同模型输入的候选成组保留，缺分候选也进入首轮。完成首轮所有批次仍无有效测速时才尝试同组剩余的 UB 合格项。`1.0` 保留全部，整数 `1` 的目标是一项，等价组可能使实际数量更多。
 
-## 4. VfSimulator 与离线 VF 验证
+## 4. VF 运行时预测与离线验证
 
-**运行时仍使用双 IR。** 为了检查切换 VF 模式时中间量的变化，[离线入口](ub/vf_partition.py) 还需要基线 VFFusion 前的快照。它通过 `bishengir-opt` 单独重放融合 Pass，复用同一 tiling、同一 CV 结构的结果。此入口不会把预览值写入运行时的 `predicted_bytes` 或 `ub_eligible`。
+**运行时**在双 IR 基础上按需使用 VFFusion 前快照。[RescuePartitions](ub/vf_partition.py) 按布局选择匹配的 max-parallel 来源，调用配套 `bishengir-opt` 比较融合边界。必要时进一步重放到向量化或 VF 合并阶段。可解释的对象变化参与 `predicted_bytes` 和 `ub_eligible` 的计算。缓存、三档差异及失败行为详见 [VF 建模说明](A5_VF_UB_MODEL.md)。
+
+**离线验证**可以独立重放、检查稳定性并核对 VfSimulator 指令目录。下图展示混合核宽读窄写的验证过程，预览文件不写回调优器。
 
 ```mermaid
 flowchart LR
     A["固定 tiling 和 CV 的 max-parallel 基线"] --> B["VFFusion 前快照"]
     A --> C["TTAdapter 与规划前 HIVM"]
-    B --> D["只重放融合划分，比较输出是否稳定"]
+    B --> D["重放融合，按需继续向量化，比较输出是否稳定"]
     D --> E["识别跨 VF 的唯一宽读窄写链路"]
     C --> E
     E --> F["分别计算独立分配与共享分配的峰值"]
@@ -182,7 +186,7 @@ flowchart LR
 |---|---|---|
 | VF 边界重放 | 按模式缓存输出。`--repeat 6` 对每个需要的模式执行六次，若输出摘要不同则返回 `unstable_vf_replay` | 默认只执行一次。重复一致仍无法证明未来划分不变 |
 | 混合核复用估算 | [vf_mixed.py](ub/vf_mixed.py) 识别唯一消费的 FP32 中间量被下一 VF 转为 BF16/FP16 并写出，映射唯一写回对象。比较保持原布局、额外分配、宽窄共享三种方案 | 仅对映射和生命周期有依据的链路给出预览。FP32 读和窄写尺寸比本身不能证明共享 |
-| 流水和搬运修正 | 末端写回在内层流水之后时，检查是否误继承了内部 load 的副本。相邻搬运循环尝试单独保护入站 DMA 的存活区间 | 只在离线混合核预览路径尝试这些新规则 |
+| 流水和搬运修正 | 末端写回在内层流水之后时，检查是否误继承了内部 load 的副本。相邻搬运循环尝试单独保护入站 DMA 的存活区间 | 依赖可识别的循环、DMA 和写回对象 |
 | VfSimulator 指令约束 | 可选读取 [指令目录](https://github.com/tilesim/VfSimulator/blob/338d888f0cef5d354d559363bfea6ea96ffb2277/configs/instruction_catalog.json)，以 `span × memory_address_unit_bytes` 核对一次写入的字节数及整行兼容性 | 该检查输出 `packed_compatible`，不改变预测字节、VF 分组或筛选结论 |
 | 编译后核查 | 单独调用 `Handoff.audit_transfer` 核对同索引连续视图和先宽读后窄写，另对照规划偏移及副本数 | 实际地址共用由 PlanMemory 记录确认。写宽相符不能证明最终机器指令选型 |
 | 双块压力提示 | 沿融合前 IR 追踪跨核输入与独立循环累加块，在同形 FP32 更新中估算两块合计字节数 | `pair_pressure_B`、`pair_alert` 仅用于诊断。触发不能代替峰值预测，未触发不能证明安全 |
@@ -196,10 +200,10 @@ flowchart LR
 ```bash
 python -m third_party.ascend.costmodel.ub.vf_partition \
   manifest.json requests.json preview.json /path/to/bishengir-opt \
-  --repeat 6 --vf-catalog /path/to/VfSimulator/configs/instruction_catalog.json
+  --outline --repeat 6 --vf-catalog /path/to/VfSimulator/configs/instruction_catalog.json
 ```
 
-可省略 `--vf-catalog`。`reference_bytes` 表示沿用原布局，`separate_bytes` 表示中间量额外分配，`projected_bytes` 表示预览估算。空值必须结合 `reason` 解读。`preview_only=true` 的文件不能当作产品筛选结果。
+省略 `--outline` 可仅重放早期划分。也可省略 `--vf-catalog`。`reference_bytes` 表示沿用原布局，`separate_bytes` 表示中间量额外分配，`projected_bytes` 表示预览估算。空值必须结合 `reason` 解读。`preview_only=true` 的文件不能当作产品筛选结果。
 
 ## 5. 离线进展与限制
 

@@ -62,7 +62,7 @@ from .utils import get_byte_per_numel, is_valid_axis_name, valid_axis_names
 from .ubtuner import UBTuner, get_origin_fn
 from .vector_axes import VectorAxes
 from ..ub_capture import trial_phase, trial_scope
-from .ub_rescue import NoCompiledConfigs, launch_options, overflow_record, rescue
+from .ub_rescue import NoCompiledConfigs, TrialExecutor, launch_options, overflow_record, rescue, trial_timer
 
 # Import CV autotune components
 from .cv_autotune.generators.cv_tile_generator import CVTileGenerator
@@ -2303,6 +2303,7 @@ class AutoTilingTuner(Autotuner):
         if cache_miss:
             self.ub_rescue_stats = {}
             self.ub_rescue_results = {}
+            self.ub_original_costs = {}
             # prune configs
             pruned_configs = self.prune_configs(kwargs)
             diagnostics = self._user_config_diagnostics
@@ -2386,7 +2387,8 @@ class AutoTilingTuner(Autotuner):
                 final_kwargs["ascend_ub_trial"] = "original"
             exact = single_trial or getattr(config, "_ascend_ub_rescued", False)
             with trial_scope("original" if single_trial else None), exact_request_scope() if exact else nullcontext():
-                ret = self.fn.run(*args, **final_kwargs)
+                with trial_timer(self, config, "launch_seconds") if single_trial else nullcontext():
+                    ret = self.fn.run(*args, **final_kwargs)
             if single_config_cache_pending:
                 self.cache[key] = config
                 self._record_user_config(config, "selected", "Only one config remains; executed without benchmarking.")
@@ -2430,6 +2432,8 @@ class AutoTilingTuner(Autotuner):
             self._try_ubtuner(*args, config=config, excp=excp, run_fns=run_fns, **kwargs)
         self._compile_failed_configs.append(config)
         if config not in run_fns:
+            if getattr(self, "_in_ub_rescue", False):
+                self.ub_rescue_results[config]["compile_status"] = "compile_failed"
             if config in getattr(self, "_ub_failures", {}):
                 self._ub_failures[config] = overflow_record(excp)
             if not getattr(self, "_in_ub_rescue", False):
@@ -2571,6 +2575,10 @@ class AutoTilingTuner(Autotuner):
 
             if config in getattr(self, "_ub_failures", {}):
                 self._ub_failures[config] = failure.get("ub_failure")
+                if hasattr(self, "ub_original_costs"):
+                    self.ub_original_costs[config] = {"compile_status": "cached_failure", "vendor_seconds": None}
+            elif getattr(self, "_in_ub_rescue", False):
+                self.ub_rescue_results[config]["compile_status"] = "cached_failure"
             cached_configs.append(config)
             if knobs.autotuning.print:
                 print("Triton autotuning: skip cached compile-failed config "
@@ -2617,16 +2625,19 @@ class AutoTilingTuner(Autotuner):
             max_workers = min(psutil.cpu_count(logical=False) * 3 // 4, len(kernels_call))
             future_kernels = []
             failed_submission = None
+            timed = trial_phase.get() or getattr(self, "_in_ub_rescue", False)
+            executor_type = TrialExecutor if timed else ThreadPoolExecutor
             try:
                 with (
-                        ThreadPoolExecutor(max_workers=max_workers, initializer=trial_phase.set,
-                                           initargs=(trial_phase.get(), )) as executor,
+                        executor_type(max_workers=max_workers, initializer=trial_phase.set,
+                                      initargs=(trial_phase.get(), )) as executor,
                         triton.AsyncCompileMode(executor) as mode,
                 ):
                     for config, fn in kernels_call.items():
                         self._record_user_config(config, "compiling", "Compilation did not complete.")
                         try:
-                            future_kernels.append((config, fn(warmup=True)))
+                            with trial_timer(self, config, "submit_seconds"):
+                                future_kernels.append((config, fn(warmup=True)))
                         except (CompileTimeAssertionFailure, MLIRCompilationError, OutOfResources) as e:
                             if getattr(self, "_in_ub_rescue", False) or overflow_record(e) is not None:
                                 exc = e
@@ -2684,7 +2695,8 @@ class AutoTilingTuner(Autotuner):
             for config, fn in kernels_call.items():
                 self._record_user_config(config, "compiling", "Compilation or initial execution did not complete.")
                 try:
-                    compiled_kernel = fn(warmup=False)
+                    with trial_timer(self, config, "launch_seconds"):
+                        compiled_kernel = fn(warmup=False)
                     if hasattr(compiled_kernel, "packed_metadata"):
                         fn.target_kernel_name = compiled_kernel.packed_metadata.get("kernel_name")
                     run_fns[config] = functools.partial(fn, warmup=False)

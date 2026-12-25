@@ -5,6 +5,77 @@ import copy
 import math
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+
+
+class TrialExecutor(ThreadPoolExecutor):
+    """Propagate only the candidate's timer, never the async compiler context."""
+
+    def submit(self, fn, /, *args, **kwargs):
+        from ..ub_capture import trial_cost, timed_stage
+        row = trial_cost.get()
+        if row is None:
+            return super().submit(fn, *args, **kwargs)
+
+        def run():
+            token = trial_cost.set(row)
+            try:
+                with timed_stage("worker_seconds"):
+                    return fn(*args, **kwargs)
+            finally:
+                trial_cost.reset(token)
+
+        return super().submit(run)
+
+
+@contextmanager
+def trial_timer(tuner, config, stage):
+    from ..ub_capture import trial_cost, trial_phase, timed_stage
+    row = None
+    if getattr(tuner, "_in_ub_rescue", False):
+        row = tuner.ub_rescue_results.get(config)
+    elif trial_phase.get() == "original":
+        row = tuner.ub_original_costs.setdefault(config, {"vendor_seconds": None, "plan_replay_seconds": None})
+    if row is None:
+        yield
+        return
+    token = trial_cost.set(row)
+    try:
+        with timed_stage(stage):
+            yield
+    finally:
+        trial_cost.reset(token)
+
+
+def timed_predictions(rows, summary):
+    """Charge shared work once, to the first request that actually needs it."""
+    rows = iter(rows)
+    while True:
+        before = summary["adapter_seconds"]
+        start = time.perf_counter()
+        try:
+            values, prediction = next(rows)
+        except StopIteration:
+            return
+        total = time.perf_counter() - start
+        frontend = summary["adapter_seconds"] - before
+        vf = getattr(prediction, "vf_seconds", 0.0)
+        summary["vf_seconds"] += vf
+        summary["prediction_seconds"] += total
+        yield values, prediction, {
+            "adapter_seconds": frontend,
+            "vf_seconds": vf,
+            "vf_status": getattr(prediction, "vf_status", ""),
+            "ub_seconds": max(0.0, total - frontend - vf),
+            "prediction_seconds": total,
+            "ttir_seconds": 0.0,
+            "score_seconds": 0.0,
+            "submit_seconds": None,
+            "worker_seconds": None,
+            "launch_seconds": None,
+            "vendor_seconds": None,
+        }
 
 
 class NoCompiledConfigs(RuntimeError):
@@ -18,6 +89,8 @@ def overflow_record(exc):
         seen.add(id(exc))
         record = getattr(exc, "ascend_ub_failure", None)
         if record is not None:
+            if getattr(exc, "ascend_vf_optimizer", None) and getattr(exc, "ascend_before_vf", None):
+                return (*record, exc.ascend_before_vf, exc.ascend_vf_optimizer)
             return record
         exc = exc.__cause__
     return None
@@ -83,6 +156,39 @@ def rescue(tuner, args, kwargs):
     raise RuntimeError(f"Dual-IR rescue produced no valid timings: {summary}")
 
 
+def _can_share_vector(tuner, base, adapter):
+    # A hook or heuristic can specialize the request before the JIT sees it.
+    if (base.pre_hook or getattr(base, "ubtune_cfg", None) or getattr(tuner, "user_defined_pre_hook", False)
+            or getattr(tuner, "user_defined_post_hook", False) or set(tuner.arg_names).intersection(adapter.FIELDS)
+            or getattr(tuner.fn, "pre_run_hooks", True)):
+        return False
+    from triton.runtime.jit import JITFunction
+    return isinstance(tuner.fn, JITFunction)
+
+
+def _unique_trials(pool, results, adapter, aliases):
+    """Group proven inactive CV requests before scoring and shortlisting."""
+    static = {c: results[c] for c in pool if results[c]["cv_key"] == (False, )}
+    if not static:
+        return pool
+    trials = []
+    layout = {*adapter.SLOTS, adapter.OUTER}
+    for config in pool:
+        row = results[config]
+        if row["static_equivalent"]:
+            key = copy.copy(config)
+            key.kwargs = {k: v for k, v in config.kwargs.items() if k not in layout}
+            key.kwargs[adapter.DYNAMIC] = False
+            owner = static.get(key)
+            if (owner and owner["baseline_id"] is not None and owner["baseline_id"] == row["baseline_id"]
+                    and owner["predicted_bytes"] == row["predicted_bytes"]):
+                row["shared_with"] = owner["candidate_id"]
+                aliases[config] = key
+                continue
+        trials.append(config)
+    return trials
+
+
 def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary):
     from ..ub_capture import trial_scope
     from .costmodel_runtime import _materialize_costmodel_input, score_rescue_configs, select_costmodel_configs
@@ -91,13 +197,14 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
     results, scores, keys = {}, {}, {}
     capacities = {f.capacity for f in failures}
     capacity = next(iter(capacities)) if len(capacities) == 1 else None
+    seed = {}
 
     def lower(options, base=base):
         summary["adapter_calls"] += 1
         started = time.perf_counter()
         try:
             text, active = _materialize_costmodel_input(tuner.fn, _candidate(base, options), tuner.nargs, launch,
-                                                        adapter_only=True)
+                                                        adapter_only=True, ttir_cache=seed)
         except Exception as error:
             summary["adapter_failures"] += 1
             summary["adapter_error_" + type(error).__name__] += 1
@@ -110,11 +217,22 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
 
     started = time.perf_counter()
     use_ub = policy.get("enable_ub", True)
-    rows = (adapter.predict(failures, lower=lower) if use_ub else
-            (({**cv, **back}, None) for cv in adapter.cv_variants() for back in adapter.backend_variants()))
+
+    def projections():
+        if not use_ub:
+            for cv in adapter.cv_variants():
+                for back in adapter.backend_variants():
+                    yield {**cv, **back}, None
+            return
+        with ExitStack() as stack:
+            seed["stack"] = stack
+            yield from adapter.predict(failures, lower=lower, verify_vector=_can_share_vector(tuner, base, adapter))
+        summary["ttir_cache_hits"] += seed.get("hits", 0)
+
+    rows = projections()
     candidates = []
     layouts = set()
-    for request_id, (values, prediction) in enumerate(rows):
+    for request_id, (values, prediction, costs) in enumerate(timed_predictions(rows, summary)):
         cv = adapter.cv_key(values)
         layouts.add(cv)
         peak = prediction.peak if prediction else None
@@ -134,12 +252,19 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
             summary["predicted_over"] += 1
         else:
             summary["predicted_within"] += 1
+        if costs["vf_status"]:
+            summary["vf_requests"] += 1
+            summary["vf_evaluations"] += int(costs["vf_seconds"] > 0)
         # Only an explicit opt-out bypasses the budget. Keep every row
         # observable, including unknowns, but never retry rejected rows.
         eligible = not use_ub or (peak is not None and capacity is not None and peak <= capacity)
         if eligible:
             candidates.append(config)
         results[config] = {
+            **costs,
+            "compile_status": "not_attempted",
+            "static_equivalent": getattr(prediction, "static_equivalent", False),
+            "shared_with": None,
             "cv_key": cv,
             "subblock_binding": getattr(prediction, "binding", "unknown"),
             "candidate_id": (group_id, request_id),
@@ -154,10 +279,15 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
     summary["cv_requests"] += len(layouts)
     summary["ub_eligible"] += len(candidates)
     summary["ub_filtered"] += len(results) - len(candidates)
+    aliases = {}
+    candidates = _unique_trials(candidates, results, adapter, aliases)
+    summary["shared_trials"] += len(aliases)
+    summary["unique_trials"] += len(candidates)
     summary["expansion_seconds"] += time.perf_counter() - started
     started = time.perf_counter()
     if candidates and policy.get("enable_perf", True):
-        scores, keys = score_rescue_configs(tuner.fn, base, tuner.nargs, launch, candidates, policy, summary)
+        scores, keys = score_rescue_configs(tuner.fn, base, tuner.nargs, launch, candidates, policy, summary,
+                                            costs=results)
 
     summary["score_seconds"] += time.perf_counter() - started
     summary["scored"] += len(scores)
@@ -169,8 +299,9 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
         primary.extend(config for config in candidates if config not in scores)
     summary["retained"] += len(primary)
     for config, row in results.items():
-        row["predicted_us"] = scores.get(config)
+        row["predicted_us"] = scores.get(aliases.get(config, config))
         row["attempted"] = False
+        row["model_total_seconds"] = row["prediction_seconds"] + row["ttir_seconds"] + row["score_seconds"]
     tuner.ub_rescue_results.update(results)
     timings = {}
     # Bound the number of concurrently live compiler futures.
@@ -186,6 +317,7 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
                 batch = pool[start:start + 64]
                 for config in batch:
                     results[config]["attempted"] = True
+                    results[config]["compile_status"] = "pending"
                 try:
                     with trial_scope("expanded" if use_ub else None):
                         measured = tuner._batch_bench(*args, configs=batch, **trial)
@@ -195,8 +327,14 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
                     first = value[0] if isinstance(value, (list, tuple)) and value else value
                     if isinstance(first, (float, int)) and math.isfinite(first) and first > 0:
                         timings[config] = value
+                        results[config]["compile_status"] = "benchmarked"
     finally:
         tuner._in_ub_rescue = False
+        for config, owner in aliases.items():
+            if results[owner]["attempted"]:
+                results[config]["compile_status"] = "shared_trial"
+        summary["vendor_seconds"] += sum(row["vendor_seconds"] or 0.0 for row in results.values())
+        summary["vendor_calls"] += sum(row["vendor_seconds"] is not None for row in results.values())
     summary["bench_seconds"] += time.perf_counter() - started
     summary["benchmarked"] += len(timings)
     return timings

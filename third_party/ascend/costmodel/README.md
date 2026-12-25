@@ -41,7 +41,8 @@ tilings. The model estimates each candidate's absolute peak from the IR pair.
 With UB filtering enabled, only known peaks at or below capacity advance
 to TTIR scoring and trial compilation. Unknown and over-budget candidates
 remain visible in `ub_rescue_results`. The default `top_k=1.0` keeps all
-UB-eligible candidates in enumeration order. Check `ub_rescue_stats` for
+UB-eligible representatives in enumeration order. Verified static vector aliases
+record `shared_with` instead of running another trial. Check `ub_rescue_stats` for
 counts and `ub_rescue_results` for predictions keyed by Config.
 
 For ranking experiments use `prune_configs_by={"costmodel": {"top_k": 0.5}}`.
@@ -52,9 +53,9 @@ the tuner try the remaining UB-eligible groups. Each tiling shares one performan
 Only the options supported by the native timing model distinguish scores.
 The A5 profile defaults to `ascend_davidv100.json` and accepts a `hardware_config` override.
 
-The [offline VF preview](ub/vf_partition.py) can replay the fusion pass and
-optionally check a VfSimulator instruction catalog. It never supplies runtime
-pruning decisions. Automatic tuning has no VfSimulator dependency.
+The [A5 VF model](A5_VF_UB_MODEL.md) can replay fusion and vectorization
+on matching baseline layouts to estimate UB before trial compilation.
+Only the optional offline instruction check uses a VfSimulator catalog.
 
 ## Host-only fused-attention smoke test
 

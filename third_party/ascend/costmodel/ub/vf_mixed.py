@@ -174,8 +174,22 @@ def handoffs(ir, name):
     return result
 
 
-def mixed_scopes(base, before):
+def mixed_scopes(base, before, preplan=None):
     """Require one AIC/AIV pair from the same kernel, excluding backup functions."""
+    # Baselines drops scopes with no UB entries. Accept a missing AIC
+    # graph only if its matching function exists at both boundaries and
+    # every heap allocation explicitly belongs to Cube-local memory.
+    if len(base.scopes) == 1 and preplan and base.scopes[0].name.endswith("_mix_aiv"):
+        vector, = base.scopes
+        name = vector.name[:-3] + "aic"
+        for symbol in (name, vector.name):
+            _function(before, symbol)
+            _function(preplan, symbol)
+        cube = _function(preplan, name)
+        allocs = [line for line in cube.splitlines() if re.search(r"\bmemref\.alloc\b", line)]
+        if ("address_space<ub>" not in cube and "hivm.vector_function" not in cube and allocs
+                and all(re.search(r"#hivm\.address_space<(?:cc|cbuf)>>\s*$", line) for line in allocs)):
+            return None, vector
     if len(base.scopes) != 2:
         raise UnsupportedModelError("mixed_vf_mapping_unresolved")
     cube, vector = sorted(base.scopes, key=lambda s: s.name)

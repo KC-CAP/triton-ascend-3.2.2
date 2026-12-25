@@ -10,7 +10,8 @@ _RECOVERY_OPTIONS = {
     "multibuffer": ("--enable-auto-multi-buffer", False),
 }
 _ERROR = re.compile(
-    r"^(?:loc\([^\r\n]*\):\s*|[\w./+-]+:\s*)?(?:(?:fatal |LLVM )?error:\s*|\[(?:ERROR|FATAL)\]\s*)(.*)$", re.I)
+    r"^(?:loc\([^\r\n]*\):\s*|[\w./+-]+(?::\d+:\d+)?:\s*)?(?:(?:fatal |LLVM )?error:\s*|\[(?:ERROR|FATAL)\]\s*)(.*)$",
+    re.I)
 # These wrappers accompany a concrete diagnostic. Never infer overflow from a wrapper alone.
 _PIPELINE_SUMMARY = re.compile(
     r"Failed to run (?:BiSheng(?:IR|HIR)|BiShengIR regbase|buildFinalHIVMPipelines) pipeline[.!]?", re.I)

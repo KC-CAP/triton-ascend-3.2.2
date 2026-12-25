@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from itertools import product
 
@@ -46,6 +46,8 @@ class Failure:
     preplan: str | None = None
     capture_reason: str | None = None
     target: str | None = None
+    before_vf: str | None = None
+    optimizer: str | None = None
 
 
 @dataclass
@@ -393,11 +395,33 @@ class AdapterModel:
         return peak + reserved or None
 
 
-def predict(failures, *, lower=None):
+def predict(failures, *, lower=None, verify_vector=False):
     """Lower each missing CV layout once per tiling, then share it across backend requests."""
     from .dual_ir import Baselines
+    failures = tuple(failures)
     baselines = Baselines(failures, lower=lower)
+    vf = None
+    if any(f.before_vf and f.optimizer for f in failures):
+        from .vf_partition import RescuePartitions
+        vf = RescuePartitions(failures, baselines)
+    # The static layout is first. Do not spend 54 extra frontend calls on
+    # a vector kernel with no safe candidate in the original VF mode.
+    # Switching VF alone does not create duplicate trials on unverified layouts.
+    static_viable = False
     for cv in cv_variants():
+        equivalent = (verify_vector and static_viable and lower is not None and cv[DYNAMIC]
+                      and baselines.verify_vector_revert(cv_key(cv), lower))
         for backend in backend_variants():
             values = {**cv, **backend}
-            yield values, baselines.forecast(values)
+            request = {**backend, DYNAMIC: False} if equivalent else values
+            prediction = baselines.forecast(request)
+            if vf and values[VF] != "max-parallel":
+                effective = {**request, DYNAMIC: False} if cv_key(request) in baselines.reverted else request
+                prediction = vf.resolve(effective, prediction)
+            if equivalent:
+                prediction = replace(prediction, static_equivalent=True)
+            elif (verify_vector and not cv[DYNAMIC] and len(failures) == 1
+                  and backend[VF] == (failures[0].options.get(VF) or "max-parallel") and prediction.peak is not None
+                  and failures[0].capacity and prediction.peak <= failures[0].capacity):
+                static_viable = True
+            yield values, prediction

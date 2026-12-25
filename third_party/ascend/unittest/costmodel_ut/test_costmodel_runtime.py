@@ -6,6 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -69,6 +70,34 @@ class CostmodelRuntimeTest(unittest.TestCase):
         self.assertAlmostEqual(self.cm.parse_latency("Estimated Time: 3.25 us"), 3.25)
         self.assertEqual(self.cm.parse_latency("noise"), float("inf"))
 
+    def test_cv_ttir_seed_reparsed_only_for_same_specialization(self):
+        ns = types.SimpleNamespace
+        calls = []
+
+        def build():
+            calls.append(1)
+            return "normalized module"
+
+        def parse(path, ctx):
+            self.assertEqual(Path(path).read_text(), "normalized module")
+            return ns()
+
+        with ExitStack() as stack:
+            cache = {"stack": stack}
+
+            def lower(slot, signature="same", stages=1):
+                opts = ns(buf_slot_num_of_crosscore=slot, num_stages=stages)
+                return self.cm._adapter_ttir(ns(hash=lambda: signature), opts, "950", "ctx",
+                                             ns(parse_mlir_module=parse), build, cache)
+
+            lower(1)
+            self.assertEqual(lower(2).context, "ctx")
+            self.assertEqual(cache["hits"], 1)
+            lower(2, "other")
+            lower(2, stages=2)
+            self.assertEqual(len(calls), 3)
+        self.assertFalse(Path(cache["path"]).exists())
+
     def test_supplemental_lowering_stops_at_adapter_and_reports_effective_route(self):
         ns = types.SimpleNamespace
         events = []
@@ -116,7 +145,11 @@ class CostmodelRuntimeTest(unittest.TestCase):
         stats = Counter()
         with patch.object(self.cm, "_materialize_costmodel_input", return_value=item) as frontend, \
                 patch.object(self.cm, "costmodel_bench", side_effect=[(None, 2.), (None, 1.)]) as bench:
-            scores, keys = self.cm.score_rescue_configs(None, "base", {}, {}, candidates, {"top_k": 1.0}, stats)
+            costs = {key: {"ttir_seconds": 0.0} for key in candidates}
+            scores, keys = self.cm.score_rescue_configs(None, "base", {}, {}, candidates, {"top_k": 1.0}, stats,
+                                                        costs=costs)
+        self.assertTrue(all(row["score_seconds"] >= 0 for row in costs.values()))
+        self.assertEqual(costs[candidates[1]]["ttir_seconds"], 0.0)
         frontend.assert_called_once()
         self.assertEqual(stats["score_calls"], 2)
         self.assertEqual(bench.call_count, 2)

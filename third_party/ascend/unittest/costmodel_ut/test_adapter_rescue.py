@@ -92,12 +92,12 @@ def _load_tuner(monkeypatch, config_count, failure):
     calls = []
     fake = ModuleType("triton.backends.ascend.runtime.costmodel_runtime")
 
-    def frontend(fn, config, args, launch, *_, adapter_only, adapter_metadata=None):
+    def frontend(fn, config, args, launch, *_, adapter_only, adapter_metadata=None, ttir_cache=None):
         assert adapter_only and model.VF not in launch and model.STAGES not in launch
         calls.append(config.kwargs)
         return DMA, False
 
-    def score(fn, base, named_args, launch, candidates, policy, summary):
+    def score(fn, base, named_args, launch, candidates, policy, summary, *, costs=None):
         summary["score_calls"] += 1
         return {config: 1.0 for config in candidates}, {}
 
@@ -191,7 +191,12 @@ def test_rescue_after_all_overflow_only_and_cache(monkeypatch, count):
     assert tuner.ub_rescue_stats["retained"] == tuner.ub_rescue_stats["scored"] == 55 * 9 * 3
     assert tuner.ub_rescue_stats["score_calls"] == 1
     assert len(tuner.ub_rescue_results) == 6270
+    assert len(tuner.ub_original_costs) == count
+    assert sum(r["prediction_seconds"]
+               for r in tuner.ub_rescue_results.values()) == pytest.approx(tuner.ub_rescue_stats["prediction_seconds"])
     for row in tuner.ub_rescue_results.values():
+        assert row["vendor_seconds"] is None  # No compiler in this host stub.
+        assert (row["launch_seconds"] is not None) == row["attempted"]
         assert row["attempted"] == row["ub_eligible"] == (row["predicted_over"] is False)
         assert row["predicted_us"] == (1.0 if row["ub_eligible"] else None)
         if row["attempted"]:
@@ -220,6 +225,46 @@ def test_parallel_submission_and_negative_cache(monkeypatch):
     tuner.cache.clear()
     assert tuner._run_autotune(0) == "ub-aware-op"
     assert not calls
+
+
+def test_vector_layout_verification_is_lazy_and_once_per_cv(monkeypatch):
+    from third_party.ascend.costmodel.ub import dual_ir
+    calls = []
+
+    def verify(self, cv, lower):
+        calls.append(cv)
+        return True
+
+    monkeypatch.setattr(dual_ir.Baselines, "verify_vector_revert", verify)
+    failure = model.Failure(512, 256, *FAILURE[1:])
+    predictions = list(model.predict([failure], lower=lambda opts: None, verify_vector=True))
+    assert len(calls) == len(set(calls)) == 54
+    assert sum(p.static_equivalent for _, p in predictions) == 54 * 114
+    calls.clear()
+    monkeypatch.setattr(model, "backend_variants", lambda: iter([{model.STAGES: 2, model.VF: "max-parallel"}]))
+    assert all(not p.static_equivalent for _, p in model.predict([failure], lower=lambda o: None, verify_vector=True))
+    assert not calls
+
+
+def test_only_verified_reverts_share_a_static_trial_before_scoring(monkeypatch):
+    tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
+    static = {model.DYNAMIC: False, model.STAGES: 1, model.PRELOAD: False, model.VF: "max-parallel"}
+    dyn = {**static, **list(model.cv_variants())[1]}
+    specs = [(static, False, 128), (dyn, True, 128), ({**dyn, model.VF: "all-op"}, True, 128),
+             ({**dyn, model.PRELOAD: True}, True, 128), ({**dyn, model.STAGES: 2}, True, 128),
+             ({**dyn, model.OUTER: True}, False, 128), ({**dyn, model.SLOTS[0]: 2}, True, 160)]
+    rows = [(cfg, SimpleNamespace(peak=size, reason="test", source=0, static_equivalent=verified))
+            for cfg, verified, size in specs]
+    monkeypatch.setattr(model, "predict", lambda *args, **kwargs: iter(rows))
+    tuner._batch_bench = lambda *args, configs, **kwargs: {configs[0]: 1.0}
+    assert tuner._run_autotune(0) == "max-parallel"
+    assert tuner.ub_rescue_stats["ub_eligible"] == 7
+    assert tuner.ub_rescue_stats["unique_trials"] == tuner.ub_rescue_stats["scored"] == 6
+    owner, shared, *others = tuner.ub_rescue_results.values()
+    assert owner["attempted"] and all(item["attempted"] for item in others)
+    assert shared["shared_with"] == owner["candidate_id"] and shared["compile_status"] == "shared_trial"
+    assert not shared["attempted"] and shared["vendor_seconds"] is None
+    assert shared["predicted_us"] == owner["predicted_us"]
 
 
 def test_no_recursion_after_all_rescue_candidates_fail(monkeypatch):
@@ -261,7 +306,7 @@ def test_lower_ratio_preserves_unscored_and_retries_if_primary_fails(monkeypatch
     monkeypatch.setattr(model, "backend_variants",
                         lambda: [{model.STAGES: 1, model.PRELOAD: False, model.VF: vf} for vf in model.VF_MODES])
 
-    def score(fn, base, named_args, launch, candidates, policy, summary):
+    def score(fn, base, named_args, launch, candidates, policy, summary, *, costs=None):
         return {candidates[0]: 1., candidates[1]: 2.}, {}
 
     def select(configs, scores, keys, ratio):
@@ -295,6 +340,107 @@ def test_collect_only_matching_local_attempt():
     assert error.stderr.strip() == diag.strip().encode()
     for bad in (local + workspace + diag, local + diag + local + diag, local + "retrying with vf\n" + diag):
         assert capture.extract_snapshot(failed(bad))[0] is None
+
+
+def test_capture_vf_matches_failed_local_pass_only(monkeypatch):
+    cmd = ["compiler", "input", "--enable-triton-kernel-compile=true"]
+    flags = ("--enable-tuning-mode --mlir-print-ir-before= --mlir-print-ir-module-scope --mlir-disable-threading "
+             "--mlir-print-ir-after-failure --vf-fusion-mode")
+    actual, _ = capture.capture_command(cmd, flags)
+    assert "--mlir-print-ir-before=vf-fusion,hivm-plan-memory" in actual
+    assert "--mlir-print-ir-after-failure" in actual
+    assert "--mlir-print-ir-after-failure" not in capture.capture_command(cmd, flags, phase="expanded")[0]
+    pre = "// -----// IR Dump Before VFFusion (vf-fusion) //----- //\nmodule {\n}\n"
+    local = "// -----// IR Dump Before PlanMemory (hivm-plan-memory) //----- //\n" + DEVICE + MARKED + "}\n"
+    failed = local.replace("Before PlanMemory", "After PlanMemory Failed")
+    summary = "[ERROR] Failed to run BiShengIR regbase pipeline\n"
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv)
+        assert kw["input"] == DEVICE + MARKED + "}"
+        return SimpleNamespace(
+            returncode=1, stderr="/tmp/a.mlir:3:1: error: ub overflow, requires 4096 bits "
+            "while 2048 bits available!", stdout="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    def collect(text):
+        exc = subprocess.CalledProcessError(1, cmd, output=b"", stderr=text.encode())
+        ir, reason = capture.extract_snapshot(exc, "bishengir-opt")
+        return exc, ir, reason
+
+    err, ir, reason = collect(pre + local + failed + summary)
+    assert reason is None and ir == DEVICE + MARKED + "}"
+    assert err.ascend_before_vf == "module {\n}" and err.ascend_plan_evidence == (512, 256)
+    assert b"memref" not in err.stderr
+    for message in (pre + local + summary, pre + local + failed + summary + "error: cc overflow",
+                    pre + local + failed + summary + "retrying with another mode",
+                    pre + local.replace("func.func", "func.func hivm.backup_function") + failed + summary):
+        assert collect(message)[1] is None
+    assert len(calls) == 1
+    diag = "error: ub overflow, requires 4096 bits while 2048 bits available!"
+    err, ir, _ = collect(pre + pre + local + diag)
+    assert ir and err.ascend_before_vf is None and len(calls) == 1
+
+
+def test_runtime_vf_replay_is_shared_and_cannot_borrow_other_cv_layouts(monkeypatch):
+    from third_party.ascend.costmodel.ub import vf_partition as vf
+    calls = []
+
+    class Preview:
+
+        def __init__(self, *args, **kw):
+            calls.append("init")
+
+        def forecast(self, values):
+            calls.append(values[model.VF])
+            return vf.Preview(512, 128, "vf_outline_preview")
+
+    monkeypatch.setattr(vf, "PartitionPreview", Preview)
+    failure = model.Failure(512, 256, *FAILURE[1:], before_vf="module", optimizer="bishengir-opt")
+    predictions = list(model.predict([failure]))
+    assert predictions[0][1].reason != "vf_outline_preview"
+    assert predictions[2][1].peak == 128
+    assert predictions[2][1].vf_status == "vf_outline_preview"
+    assert predictions[14][1].vf_seconds == 0
+    assert len(calls) == 1 + 2 * 2 * 2  # one model, two modes, two UB depths, preload off/on
+    assert all(p.reason != "vf_outline_preview" for cfg, p in predictions if cfg[model.DYNAMIC])
+
+
+def test_worker_cost_isolated_and_failure_timed(monkeypatch):
+    tuner, _ = _load_tuner(monkeypatch, 1, "success")
+    ns = tuner._batch_bench.__globals__
+    tuner.ub_rescue_results = {1: {}, 2: {}}
+    tuner._in_ub_rescue = True
+
+    def worker(i):
+        assert capture.trial_cost.get() is tuner.ub_rescue_results[i]
+        with capture.timed_stage("vendor_seconds"):
+            if i == 1:
+                raise ValueError("failed trial")
+
+    with ns["TrialExecutor"](max_workers=1) as pool:
+        for i in (1, 2):
+            with ns["trial_timer"](tuner, i, "submit_seconds"):
+                future = pool.submit(worker, i)
+            assert isinstance(future.exception(), ValueError) == (i == 1)
+            assert pool.submit(capture.trial_cost.get).result() is None
+            row = tuner.ub_rescue_results[i]
+            assert row["worker_seconds"] >= row["vendor_seconds"] >= 0
+    assert capture.trial_cost.get() is None
+
+
+def test_runtime_attaches_vf_only_to_extended_failure_record(monkeypatch):
+    tuner, _ = _load_tuner(monkeypatch, 1, "success")
+    record = tuner._batch_bench.__globals__["overflow_record"]
+    exc = RuntimeError("diagnostic")
+    exc.ascend_ub_failure = FAILURE
+    assert record(exc) == FAILURE
+    exc.ascend_before_vf = "original VF"
+    exc.ascend_vf_optimizer = "bishengir-opt"
+    assert record(exc) == (*FAILURE, "original VF", "bishengir-opt")
+    assert exc.ascend_ub_failure == FAILURE
 
 
 def test_no_extra_vendor_probe_and_async_context():

@@ -1,8 +1,9 @@
-"""Offline VF partition preview. No candidate code generation, no pruning.
+"""VF partition estimates for offline analysis and same-layout UB rescue.
 
 Reuse the original compilation's IR immediately before VFFusion and PlanMemory.
-Replay only VFFusion with the matching bishengir-opt. A projected contraction
-is a hypothesis about materialization, never a proof of an in-place update.
+Replay VFFusion with the matching bishengir-opt. With --outline, unresolved
+partitions continue through vectorization and VF merging, before bufferization.
+A projected contraction estimates materialization without proving an in-place update.
 """
 from __future__ import annotations
 
@@ -11,11 +12,12 @@ import hashlib
 import math
 import re
 import subprocess
+import time
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from . import preplan, vf_mixed
+from . import preplan, vf_mixed, vf_outline
 from .adapter import Failure, _SHAPE
 from .dual_ir import Baselines, _functions, _key
 from .model_types import LifeInterval, MemoryEntry, UnsupportedModelError
@@ -160,7 +162,7 @@ def _project_tree(scope, entries, lines, original):
 class PartitionPreview:
     """One fixed tiling/CV baseline. Reuse pass output across MB requests."""
 
-    def __init__(self, failure, before, optimizer, catalog=None, repeat=1):
+    def __init__(self, failure, before, optimizer, catalog=None, repeat=1, outline=False):
         if repeat < 1:
             raise ValueError("expected a positive VF replay count")
         self.repeat = repeat
@@ -177,7 +179,7 @@ class PartitionPreview:
         self.catalog = catalog
         self.pair_bytes = None
         if self.mixed:
-            self.cube, self.scope = vf_mixed.mixed_scopes(self.base, before)
+            self.cube, self.scope = vf_mixed.mixed_scopes(self.base, before, failure.preplan if outline else None)
             self.pair_bytes = vf_mixed.pair_pressure(before, self.scope.name)
         else:
             self.scope, = self.base.scopes
@@ -189,9 +191,54 @@ class PartitionPreview:
         self.partitions = {}
         self.modules = {}
         self.original = None
+        self.outline = outline
+        self.outlines = {}
+
+    def _outline(self, mode):
+        if mode not in self.outlines:
+            try:
+                result = vf_outline.stable(self.before, mode, self.optimizer, self.scope.name, self.repeat,
+                                           self.digests)
+            except UnsupportedModelError as error:
+                result = str(error)
+            except (OSError, subprocess.SubprocessError):
+                result = "vf_outline_unavailable"
+            self.outlines[mode] = result
+        result = self.outlines[mode]
+        if isinstance(result, str):
+            raise UnsupportedModelError(result)
+        return result
+
+    def _outline_preview(self, source, mode, reference):
+        old, new = self._outline(MODES[0]), self._outline(mode)
+        entries, _ = self.scope.project(self.base.key, source, self.mixed)
+        if self.mixed and self.base.reuse_exchange:
+            entries = vf_outline.conditional_handoff(self.scope, entries, self.lines, old, new)
+        groups = _internal_groups(self.scope, entries, self.lines)
+        if "hfusion.reduce_with_index" in self.before:
+            # Before HIVM legalization the reduction's temporary storage is
+            # not visible yet. Keep those allocations even if calls merged.
+            groups = {}
+        updated = vf_outline.split_updates(self.scope, entries, self.lines, new.reductions - old.reductions)
+        updated = vf_outline.restore_narrow_output(self.scope, updated, groups, old, new)
+        graph, changed = vf_outline.project(updated, groups, old, new, self.scope.alignment,
+                                            vf_outline.materialized(self.scope, updated))
+        if graph == entries:
+            # A missing correspondence cannot justify reclaiming storage.
+            # Keep the reference model for these private contractions.
+            reason = "vf_retained_storage" if old != new else "vf_same_private_edges"
+            return Preview(reference, reference, reason)
+        peak = vf_mixed._peak(self.base, self.scope, graph)
+        if self.mixed and self.cube is not None:
+            cc, _ = self.cube.project(self.base.key, source, True)
+            peak = max(peak, vf_mixed._peak(self.base, self.cube, cc))
+        return Preview(reference, peak, "vf_outline_preview", changed)
 
     def _module(self, mode):
         if mode not in self.modules:
+            # A missing pass or timeout applies to the entire layout.
+            # Never retry that process for every UB depth and preload.
+            self.modules[mode] = None
             digests = []
             first = None
             for _ in range(self.repeat):
@@ -218,11 +265,34 @@ class PartitionPreview:
         if key[0] != self.base.key[0] or key[3] not in MODES:
             return Preview(None, None, "unsupported_vf_request")
         source = _key({**options, VF: MODES[0]})
-        reference = self.base.forecast(source, False).peak
+        baseline = self.base.forecast(source, False)
+        reference = baseline.peak
         if key[3] == MODES[0]:
             return Preview(reference, reference, "original_layout")
+        if self.outline and baseline.reason == "preload_exchange_overflow":
+            return Preview(reference, reference, baseline.reason)
+        # A narrower store alone cannot account for a spilling layout.
+        # Likewise flattened private transfers can cross earlier fusion
+        # boundaries. Prefer the later outline for those two cases.
+        if self.outline and ((self.mixed and reference > self.base.capacity) or
+                             (not self.mixed and any("memref.collapse_shape" in l for l in self.lines))):
+            try:
+                return self._outline_preview(source, key[3], reference)
+            except UnsupportedModelError:
+                pass
+        estimate = self._partition_preview(key, source, reference)
+        if not self.outline or estimate.projected_bytes is not None:
+            return estimate
+        try:
+            return self._outline_preview(source, key[3], reference)
+        except UnsupportedModelError as exc:
+            return Preview(reference, None, str(exc))
+
+    def _partition_preview(self, key, source, reference):
         try:
             if self.mixed:
+                if self.cube is None:
+                    return Preview(reference, None, "no_cube_ub_handoff")
                 if key[3] == "all-op":
                     return Preview(reference, None, "mixed_all_op_bypass")
                 peak, separate, packed = vf_mixed.project(self.base, self.cube, self.scope, source,
@@ -251,7 +321,65 @@ class PartitionPreview:
         return Preview(reference, plan.predicted_peak_bytes, "vf_partition_preview", saved)
 
 
-def freeze_preview(manifest, requests, output, optimizer, vf_catalog=None, repeat=1):
+class RescuePartitions:
+    """Reuse the original failed compile. Never replay a different CV layout."""
+
+    def __init__(self, failures, baselines):
+        self.failures = failures
+        self.models = baselines.models
+        self.partitions = {}
+        self.cache = {}
+
+    def resolve(self, values, prediction):
+        key = _key(values)
+        if prediction.reason == "baseline_conflict" or any(m.key[0] == key[0] and m.key[3] == key[3]
+                                                           for m in self.models):
+            return prediction
+        sources = [m for m in self.models if m.key[0] == key[0] and m.key[3] == MODES[0]]
+        if not sources:
+            return prediction
+        if key in self.cache:
+            return replace(self.cache[key], vf_seconds=0.0)
+        started = time.perf_counter()
+        # Match the normal baseline tier. Do not choose the smallest
+        # prediction if two equally specific sources disagree.
+        exact = [m for m in sources if m.key[1:3] == key[1:3]]
+        estimates = []
+        status = "vf_snapshot_missing"
+        for m in exact or sources:
+            f = self.failures[m.index]
+            if not f.before_vf or not f.optimizer:
+                continue
+            try:
+                if m.index not in self.partitions:
+                    self.partitions[m.index] = None
+                    self.partitions[m.index] = PartitionPreview(f, f.before_vf, f.optimizer, outline=True)
+                model = self.partitions[m.index]
+                if model is None:
+                    status = "vf_baseline_unsupported"
+                    continue
+                estimate = model.forecast(values)
+            except (UnsupportedModelError, OSError, subprocess.SubprocessError, ValueError, TypeError, IndexError,
+                    KeyError, OverflowError):
+                status = "vf_replay_unavailable"
+                continue
+            status = estimate.reason
+            if estimate.projected_bytes is not None:
+                estimates.append((m, estimate))
+        if len({e.projected_bytes for _, e in estimates}) > 1:
+            prediction = replace(prediction, peak=None, reason="baseline_conflict", source=None)
+            status = "vf_conflict"
+        elif estimates:
+            model, estimate = estimates[0]
+            status = estimate.reason
+            prediction = replace(prediction, peak=estimate.projected_bytes, source=model.index, reason=status,
+                                 binding=model.binding)
+        result = replace(prediction, vf_status=status, vf_seconds=time.perf_counter() - started)
+        self.cache[key] = result
+        return result
+
+
+def freeze_preview(manifest, requests, output, optimizer, vf_catalog=None, repeat=1, outline=False):
     """Freeze a separate research artifact. Never populate replay's pruning fields."""
     from .replay import _digest, _load, _write
     info = _load(manifest)
@@ -260,7 +388,7 @@ def freeze_preview(manifest, requests, output, optimizer, vf_catalog=None, repea
         raise ValueError("expected three distinct original IR snapshots")
     tt, pm, before = (p.read_text(encoding="utf-8") for p in paths)
     record = Failure(0, info["capacity_B"], tt, info["options"], pm, None, info["target"])
-    model = PartitionPreview(record, before, optimizer, _load(vf_catalog) if vf_catalog else None, repeat)
+    model = PartitionPreview(record, before, optimizer, _load(vf_catalog) if vf_catalog else None, repeat, outline)
     rows = {}
     for request in _load(requests):
         key = request["id"]
@@ -278,12 +406,14 @@ def freeze_preview(manifest, requests, output, optimizer, vf_catalog=None, repea
         output,
         dict(preview_only=True, baseline=info["id"], capacity_B=record.capacity,
              input_sha256=[_digest(p) for p in (manifest, requests, *paths)], optimizer_sha256=_digest(optimizer),
-             model_sha256=_digest(Path(__file__)), mixed_sha256=_digest(Path(vf_mixed.__file__)),
+             model_sha256=_digest(Path(__file__)), mixed_sha256=_digest(Path(vf_mixed.__file__)), outline=outline,
+             outline_sha256=_digest(Path(vf_outline.__file__)) if outline else None,
              catalog_sha256=_digest(vf_catalog) if vf_catalog else None, replay_sha256=model.digests, rows=rows))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--outline", action="store_true", help="Replay A5 vectorization up to the VF merge boundary")
     parser.add_argument("--repeat", type=int, default=1, help="Reject differing VF pass outputs over N runs per mode")
     for name in ("manifest", "requests", "output", "optimizer"):
         parser.add_argument(name, type=Path)

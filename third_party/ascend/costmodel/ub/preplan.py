@@ -83,7 +83,10 @@ def _vf_reuse_pairs(function):
             arg, path = views[transfer[2]]
             vector = re.search(r"vector<[^>]+>", line)
             if vector:
-                accesses[arg].append((transfer[1], line_no, (tuple(block), path, transfer[3], vector[0])))
+                # A full-lane UB overwrite depends on element width, not
+                # signedness or integer vs floating-point interpretation.
+                storage = re.sub(r"x(?:i|f)(16|32|64)>$", r"x\1>", vector[0])
+                accesses[arg].append((transfer[1], line_no, (tuple(block), path, transfer[3], storage)))
                 continue
         invalid.update(views[v][0] for v in SSA_TOKEN_RE.findall(line) if v in views)
     once = {i: ops[0] for i, ops in accesses.items() if len(ops) == 1 and i not in invalid}
@@ -218,7 +221,7 @@ def _independent_guards(body, carried, dst):
     return True
 
 
-def _is_direct_loop_alias(lines, loops, allocations, uses, point, src, dst):
+def _is_direct_loop_alias(lines, loops, allocations, uses, point, src, dst, *, initial=None):
     """Check a direct SCF recurrence, independently of the VF in-place heuristic."""
     start_src, start_dst = allocations[src][0], allocations[dst][0]
     enclosing = [(a, b) for a, b in loops if start_src < a <= point < b]
@@ -231,7 +234,7 @@ def _is_direct_loop_alias(lines, loops, allocations, uses, point, src, dst):
     if not header or not header[3].startswith(("scf.for ", "scf.while ")):
         return False
     init = re.findall(r"(%[\w.$-]+)\s*=\s*(%[\w.$-]+(?:#\d+)?)", header[3].partition("(")[2])
-    slots = [i for i, (_, initial) in enumerate(init) if initial == src]
+    slots = [i for i, (_, value) in enumerate(init) if value == (initial or src)]
     if len(init) != int(header[2] or 1) or len(slots) != 1:
         return False
     slot = slots[0]
@@ -288,6 +291,137 @@ def _is_direct_loop_alias(lines, loops, allocations, uses, point, src, dst):
     return True
 
 
+def _forwarded_updates(lines, loops, allocations, uses, src, updates):
+    """Require a linear chain of while results, with a proven recurrence at every hop."""
+    previous, last = src, allocations[src][0]
+    for point, dst in sorted(updates):
+        enclosing = [(a, b) for a, b in loops if last < a < point < b]
+        if len(enclosing) != 1:
+            return False
+        start, end = enclosing[0]
+        header = DEFINITION_RE.match(lines[start])
+        if not header or not header[2] or not header[3].startswith("scf.while "):
+            return False
+        values = re.findall(r"%[\w.$-]+\s*=\s*(%[\w.$-]+(?:#\d+)?)", header[3].partition("(")[2])
+        if previous != src and [i for i in range(last + 1, len(lines)) if previous in SSA_TOKEN_RE.findall(lines[i])
+                                ] != [start]:
+            return False
+        if not _is_direct_loop_alias(lines, loops, allocations, uses, point, src, dst, initial=previous):
+            return False
+        previous = f"{header[1]}#{values.index(previous)}"
+        last = end
+    return True
+
+
+def _nested_forward(lines, loops, allocations, uses, point, src, dst):
+    """Prove outer init -> inner init -> VF -> inner yield -> outer yield."""
+    definition = allocations[src][0]
+    bounds = sorted((a, b) for a, b in loops if definition < a < point < b)
+    if len(bounds) != 2:
+        return False
+    (outer, end), (inner, stop) = bounds
+    if not inner < allocations[dst][0] < point < stop < end:
+        return False
+    token = src.partition("@")[0]
+    if not _initial_views_expire(lines, definition, outer, token):
+        return False
+    for start, last, next_use, yielded in ((outer, end, inner, end - 1), (inner, stop, point, stop - 1)):
+        header = DEFINITION_RE.match(lines[start])
+        if not header or not header[3].startswith("scf.for ") or not lines[yielded].startswith("scf.yield "):
+            return False
+        init = re.findall(r"(%[\w.$-]+)\s*=\s*(%[\w.$-]+(?:#\d+)?)", header[3].partition("(")[2])
+        values = SSA_TOKEN_RE.findall(lines[yielded].partition(":")[0])
+        slots = [i for i, (_, v) in enumerate(init) if v == token]
+        if len(slots) != 1 or len(values) != len(init) or len(init) != int(header[2] or 1):
+            return False
+        slot, = slots
+        carried = init[slot][0]
+        if any(token in SSA_TOKEN_RE.findall(line) for line in lines[start + 1:last]):
+            return False
+        if [i for i in range(start + 1, last) if carried in SSA_TOKEN_RE.findall(lines[i])] != [next_use]:
+            return False
+        if start == outer:
+            forwarded = values[slot]
+            if values.count(forwarded) != 1 or any(token in SSA_TOKEN_RE.findall(line) for line in lines[end + 1:]):
+                return False
+        else:
+            result = header[1] + (f"#{slot}" if header[2] else "")
+            if forwarded != result or values[slot] != dst.partition("@")[0]:
+                return False
+            if any(result in SSA_TOKEN_RE.findall(line) for line in lines[stop + 1:end - 1]):
+                return False
+        token = carried
+    return uses[dst] == [point, stop - 1] and not any(point < i < end - 1 for i in uses[src])
+
+
+def _branch_accumulator(lines, loops, allocations, src, updates):
+    """Prove that each path through a scalar-result loop returns its updated slot or the input."""
+    first = min(point for point, _ in updates)
+    last = max(point for point, _ in updates)
+    bounds = [(a, b) for a, b in loops if allocations[src][0] < a < first <= last < b]
+    if len(bounds) != 1 or "@" in src:
+        return False
+    start, stop = bounds[0]
+    if not _initial_views_expire(lines, allocations[src][0], start, src):
+        return False
+    if any(src in SSA_TOKEN_RE.findall(line) for line in lines[start + 1:]):
+        return False
+    pending = dict(updates)
+    if len(pending) != len(updates):
+        return False
+    # Parse the structured tail only. Each block must end in a direct
+    # yield, with no other uses of the carried argument or a branch result.
+    ends, branches, stack = {}, {}, []
+    for i in range(start, stop + 1):
+        if lines[i].startswith("}"):
+            if not stack:
+                return False
+            parent = stack.pop()
+            if lines[i] == "} else {":
+                branches[parent] = i
+                stack.append(parent)
+                continue
+            ends[parent] = i
+        if lines[i].endswith("{"):
+            stack.append(i)
+
+    def prove(begin, end, carried):
+        if begin >= end or not lines[end - 1].startswith("scf.yield "):
+            return False
+        tokens = SSA_TOKEN_RE.findall(lines[end - 1].partition(":")[0])
+        if len(tokens) != 1:
+            return False
+        result, = tokens
+        if result == carried:
+            return not any(carried in SSA_TOKEN_RE.findall(l) for l in lines[begin:end - 1])
+        point = end - 2
+        if point in pending:
+            name = pending.pop(point)
+            if (allocations[name][0] != point - 1 or name.partition("@")[0] != result or not begin <= point - 1
+                    or SSA_TOKEN_RE.findall(lines[point]).count(carried) != 1):
+                return False
+            return not any(carried in SSA_TOKEN_RE.findall(l) for l in lines[begin:point])
+        opening = next((i for i, j in ends.items() if j == point and i >= begin), None)
+        if opening is None or any(carried in SSA_TOKEN_RE.findall(l) for l in lines[begin:opening]):
+            return False
+        header = DEFINITION_RE.match(lines[opening])
+        if not header or header[1] != result or header[2]:
+            return False
+        if header[3].startswith("scf.if ") and opening in branches:
+            mid = branches[opening]
+            return (carried not in SSA_TOKEN_RE.findall(header[3]) and prove(opening + 1, mid, carried)
+                    and prove(mid + 1, point, carried))
+        nested = loop_arg(opening, carried)
+        return bool(nested and prove(opening + 1, point, nested))
+
+    def loop_arg(i, initial):
+        match = re.search(r"scf\.for .*iter_args\((%[\w.$-]+) = (%[\w.$-]+)\)", lines[i])
+        return match[1] if match and match[2] == initial else None
+
+    arg = loop_arg(start, src)
+    return bool(arg and not stack and prove(start + 1, stop, arg) and not pending)
+
+
 @dataclass
 class Access:
     definition: int
@@ -299,6 +433,9 @@ class Access:
     vf: list = field(default_factory=list)
     uses: set = field(default_factory=set)
     pipeline_alias: str | None = None
+    preload_local: bool = False
+    after_exchange: bool = False
+    vf_targets: set = field(default_factory=set)
 
 
 @dataclass
@@ -319,7 +456,7 @@ class _LoopResults(dict):
         self.feedback = {}
 
 
-def _function_entries(function, scope_alignment, vf_pairs, *, cv_slots=False):
+def _function_entries(function, scope_alignment, vf_pairs, *, cv_slots=False, split_pipeline=False):
     access = {}
     selected = {}
     slot_sets = []
@@ -332,6 +469,7 @@ def _function_entries(function, scope_alignment, vf_pairs, *, cv_slots=False):
     candidates = []
     joins = []
     exclusive = []
+    local_arms = {}
     regions = []
     unique_storage = set()
     loops = []
@@ -368,6 +506,9 @@ def _function_entries(function, scope_alignment, vf_pairs, *, cv_slots=False):
                             # A value yielded by mutually exclusive local allocations
                             # remains live through every consumer of the result.
                             exclusive.append((left, right))
+                        elif (cv_slots and access[right].coupled and access[right].definition < region.start
+                              and region.start < access[left].definition < region.split and not access[left].coupled):
+                            local_arms[region.result] = (left, right, index)
             elif region is not None and not line.endswith("{"):
                 for result, root in region.items():
                     if root is not None:
@@ -482,11 +623,27 @@ def _function_entries(function, scope_alignment, vf_pairs, *, cv_slots=False):
                     raise UnsupportedModelError(f"invalid or conflicting multibuffer count for {original}")
                 copies[original] = count
                 access[original].marked = True
+                if re.search(r"\bhivm\.preload_local_buffer\s*=\s*1\s*:\s*i\d+", op):
+                    access[original].preload_local = True
         else:
-            call = re.match(r"func.call @([^(]+)\(([^)]*)\)", op)
+            call = re.match(r"(?:func\.)?call @([^(]+)\(([^)]*)\)", op)
             if call and "hivm.vector_function" in op:
                 args = SSA_TOKEN_RE.findall(call[2])
                 roots = [aliases.get(v) for v in args]
+                for pos, arg in enumerate(args):
+                    if arg not in local_arms or arg in aliases or args.count(arg) != 1:
+                        continue
+                    local, tcb, end = local_arms[arg]
+                    # A single consumer of an if-result can reuse the
+                    # local arm for its output. The TCB remains allocated
+                    # independently, even when the other branch is taken.
+                    if (selected.get(arg) == {local, tcb} and index > end
+                            and not any(arg in SSA_TOKEN_RE.findall(l) for l in lines[end + 1:index])
+                            and not access[local].dma and not access[local].marked):
+                        roots[pos] = local
+                        for root in roots:
+                            if root and access[root].definition > end and access[root].dma == {"load"}:
+                                access[root].after_exchange = True
                 for src, dst in vf_pairs.get(call[1], ()):
                     if max(src, dst) < len(roots):
                         for position, role in ((src, "read"), (dst, "write")):
@@ -497,6 +654,7 @@ def _function_entries(function, scope_alignment, vf_pairs, *, cv_slots=False):
                     for src, dst in vf_pairs.get(call[1], ()):
                         if max(src, dst) < len(roots) and roots[src] and roots[dst]:
                             candidates.append((index, roots[src], roots[dst]))
+                            access[roots[src]].vf_targets.add((index, roots[dst]))
             for pos, operand in enumerate(operands):
                 for root in ([aliases[operand]] if operand in aliases else selected.get(operand, ())):
                     uses[root].append(index)
@@ -537,6 +695,48 @@ def _function_entries(function, scope_alignment, vf_pairs, *, cv_slots=False):
                 if groups[member] == second:
                     groups[member] = first
             groups[left] = groups[right] = first
+    if not cv_slots:
+        by_src = defaultdict(list)
+        for point, src, dst in candidates:
+            if (uses[dst] and point == min(uses[dst]) and point + 1 < len(lines)
+                    and lines[point + 1].startswith("scf.yield ")):
+                by_src[src].append((point, dst))
+        for src, updates in by_src.items():
+            family = {src, *(dst for _, dst in updates)}
+            if len(updates) < 2 or len(family) != len(updates) + 1:
+                continue
+            if (any(k in groups or k in unique_storage or access[k].coupled or access[k].dma or copies.get(k, 1) != 1
+                    or allocations[k][1:] != allocations[src][1:]
+                    for k in family) or any((a in family or b in family) and not {a, b} <= family for a, b in joins)):
+                continue
+            if _branch_accumulator(lines, loops, allocations, src, updates):
+                groups.update(dict.fromkeys(family, src))
+    # Successive pipelined loops can forward a single accumulator. Do not
+    # match each join independently or carry the alias into a static layout.
+    if cv_slots and split_pipeline:
+        by_src = defaultdict(list)
+        writers = defaultdict(set)
+        for point, src, dst in candidates:
+            if (src, dst) in joins and (dst, src) in joins:
+                by_src[src].append((point, dst))
+                writers[point].add(dst)
+        for src, updates in by_src.items():
+            # Coupled recurrences in the same VF need a joint proof of
+            # update order. Never alias their outputs independently.
+            if any(len(writers[point]) != 1 for point, _ in updates):
+                continue
+            family = {src, *(dst for _, dst in updates)}
+            if len(updates) < 2 or len(family) != len(updates) + 1:
+                continue
+            if (any(k in groups or k in unique_storage or access[k].coupled or access[k].dma or copies.get(k, 1) != 1
+                    or allocations[k][1:] != allocations[src][1:]
+                    for k in family) or any((a in family or b in family) and (src not in (a, b) or not {a, b} <= family)
+                                            for a, b in joins)):
+                continue
+            if _forwarded_updates(lines, loops, allocations, uses, src, updates):
+                for name in family:
+                    access[name].pipeline_alias = src
+                unique_storage.update(family)
     # A direct loop init / yield join represents the same carried storage.
     # Keep ordinary VF candidates subject to their existing loop guard.
     for point, src, dst in candidates:
@@ -545,17 +745,28 @@ def _function_entries(function, scope_alignment, vf_pairs, *, cv_slots=False):
             continue
         if (src, dst) not in joins or any((src in join or dst in join) and set(join) != {src, dst} for join in joins):
             continue
+        if (cv_slots and copies.get(src, 1) == 1 and not access[src].coupled and not access[dst].coupled
+                and not access[src].protected and not access[dst].protected
+                and _nested_forward(lines, loops, allocations, uses, point, src, dst)):
+            alignment = math.lcm(allocations[src][2], allocations[dst][2])
+            for name in (src, dst):
+                allocations[name] = (*allocations[name][:2], alignment)
+                groups[name] = src
+            continue
         # Conditional pipeline updates can share their carried slot only
         # while the pipelined schedule survives. Keep the original entries
         # separate for a projection to a different loop structure.
         same_alignment = allocations[src][2] == allocations[dst][2]
         if "@" in dst and not same_alignment and (dst, src) in joins:
             continue
-        if same_alignment and (not cv_slots or (dst, src) not in joins or copies.get(src, 1) != 1):
+        final_store = (not cv_slots and access[src].dma == {"store"} and not access[dst].dma and access[src].marked
+                       and not access[src].protected and not access[dst].protected and not access[src].coupled
+                       and not access[dst].coupled)
+        if same_alignment and not final_store and (not cv_slots or (dst, src) not in joins or copies.get(src, 1) != 1):
             continue
         if not _is_direct_loop_alias(lines, loops, allocations, uses, point, src, dst):
             continue
-        if same_alignment:
+        if same_alignment and not final_store:
             access[src].pipeline_alias = access[dst].pipeline_alias = src
             unique_storage.update((src, dst))
             continue
@@ -567,6 +778,10 @@ def _function_entries(function, scope_alignment, vf_pairs, *, cv_slots=False):
     # can extend a VF chain. SCF aliases and rotating banks never qualify.
     tails = {}
     for point, src, dst in candidates:
+        # A VF gen/kill edge does not serialize the GM load and store
+        # queues. Leave these banks distinct for the pressure planner.
+        if access[src].dma == {"load"} and access[dst].dma == {"store"}:
+            continue
         if (src in unique_storage or dst in unique_storage or (src in groups and src not in tails) or dst in groups
                 or allocations[src][1] != allocations[dst][1] or max(uses[src]) != point or min(uses[dst]) != point
                 or min(uses[src]) == point or copies.get(src, 1) > 1 and copies.get(dst, 1) > 1):

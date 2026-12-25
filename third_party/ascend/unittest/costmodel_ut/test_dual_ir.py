@@ -270,6 +270,39 @@ def test_revert_must_match_static_ir():
     assert model.forecast(CV221).reason == "alternate_route_mismatch"
 
 
+def test_revert_preserves_shared_module_marker_and_candidate_options():
+    marker = ", ssbuffer.insertionOptimization"
+    slots = (", ssbuffer.inter_core_buf_count = 2 : i32, ssbuffer.intra_buf_count = 2 : i32"
+             ", ssbuffer.load_store_buf_count = 1 : i32")
+    static = STATIC.replace("256 : i32>>}", "256 : i32>>" + marker + "}")
+    static = static.replace("@kernel()", "@kernel() attributes {flag}")
+    reverted = static.replace(marker, marker + slots)
+    model = Baselines([failure(front=static)], lower=lambda opts: (reverted, False))
+    for opts in (CV221, {**CV221, a.STAGES: 2}, {**CV221, a.PRELOAD: True}):
+        expected = model.forecast({**opts, a.DYNAMIC: False})
+        assert expected.peak is not None
+        assert model.forecast(opts) == replace(expected, reason="verified_static_revert")
+
+    # A different operation, a new module flag or slot attributes on an op are not request noise.
+    for changed in (reverted.replace("16xf32", "32xf32"), reverted.replace(marker, marker + ", other"),
+                    reverted.replace(marker, ""), reverted.replace("{flag}", "{flag" + slots + "}")):
+        model = Baselines([failure(front=static)], lower=lambda opts: (changed, False))
+        assert model.forecast(CV221).reason == "alternate_route_mismatch"
+
+
+def test_vector_revert_requires_exact_slots_inactive_metadata_and_identical_body():
+    cv = (True, 1, 2, 3, False)
+    attrs = (", ssbuffer.insertionOptimization, ssbuffer.inter_core_buf_count = 2 : i32"
+             ", ssbuffer.intra_buf_count = 1 : i32, ssbuffer.load_store_buf_count = 3 : i32")
+    static = "module attributes {target} {\n  func.func @run()\n}"
+    reverted = static.replace("target", "target" + attrs)
+    assert du._vector_revert_matches(static, (reverted, False), cv)
+    for lowered in (None, (reverted, None), (reverted, True), (reverted.replace("1 :", "2 :"), False),
+                    (reverted.replace("@run", "@other"), False), (reverted.replace("target", "target, extra"), False)):
+        assert not du._vector_revert_matches(static, lowered, cv)
+    assert not du._matches_static_revert(static, reverted)
+
+
 def _exchange():
     return f"""
 %x = memref.alloc() : {UB}
@@ -522,6 +555,44 @@ def test_pipeline_dma_and_ub_to_l1_have_stable_loop_reservations():
             assert (interval.start, interval.end) == trace["access"][name]["loop"]
 
 
+def test_pipeline_ownership_checks_alignment_and_independent_loops():
+    scope = Baselines([failure(DYNAMIC_BODY, CV221, PIPELINED)]).models[0].scopes[0]
+    scope.cross_groups = [{"%left", "%right"}]
+    scope.banks = {"%slot"}
+    scope.entries = (replace(scope.entries[0], size_bytes=33, fixed_count=2), )
+    assert scope.alignment == 32
+    scope.to_l1 = {"%left", "%right"}
+    scope.access["%left"].loop = (1, 20)
+    scope.access["%right"].loop = (5, 10)
+    assert scope._owns_pipeline_copies(128)
+    assert not scope._owns_pipeline_copies(127)
+    scope.access["%left"].loop = (1, 4)
+    assert not scope._owns_pipeline_copies(128)
+    scope.banks.clear()
+    assert scope._owns_pipeline_copies(128)
+    scope.cross_groups.clear()
+    assert not scope._owns_pipeline_copies(128)
+
+
+def test_static_exchange_preload_requires_local_evidence():
+    base = Baselines([failure(COPY)]).models[0]
+    scope = base.scopes[0]
+    scope.has_exchange = True
+    scope.to_l1 = {"%other"}
+    target = (base.key[0], 1, True, base.key[3])
+
+    def copies():
+        entries, _ = scope.project(base.key, target, True)
+        return next(e.fixed_count for e in entries if e.entry_id == "%a")
+
+    assert copies() == 1
+    scope.access["%a"].preload_local = True
+    assert copies() == 2
+    scope.access["%a"].preload_local = False
+    scope.to_l1.clear()
+    assert copies() == 2
+
+
 def test_lifetime_projection_does_not_change_complete_graph_proofs():
     from third_party.ascend.costmodel.ub.memory_planner import plan_lite
     from third_party.ascend.costmodel.ub.model_types import LifeInterval, MemoryEntry
@@ -660,6 +731,73 @@ scope.return %buf : {UB}
     assert Baselines([failure(body, source)]).forecast(OFF).peak == 192
     other = failure(body.replace("scope.return", "test.consume"), source)
     assert Baselines([other]).forecast(OFF).reason == "unclassified_multibuffer"
+
+
+def test_only_return_with_local_preload_releases_one_copy():
+    body = f"""
+%buf = memref.alloc() : {UB}
+annotation.mark %buf {{hivm.multi_buffer = 3 : i32, hivm.preload_local_buffer = 1 : i32}} : {UB}
+scope.return %buf : {UB}
+"""
+    source = {**OFF, a.STAGES: 2, a.PRELOAD: True}
+    model = Baselines([failure(body, source)])
+    assert model.forecast(source).peak == 192
+    assert model.forecast(OFF).peak == 128
+    assert model.forecast({**source, a.PRELOAD: False}).peak == 128
+    assert Baselines([failure(body.replace("buffer = 1", "buffer = 0"), source)]).forecast(OFF).peak == 192
+
+
+def test_narrow_store_requires_one_uninterrupted_read_before_truncate():
+    fn = """vf(%x: memref<16xf32>, %y: memref<16xbf16>) {
+%a = vector.transfer_read %x[%i], %z : memref<16xf32, #hivm.address_space<ub>>, vector<16xf32>
+%b = arith.truncf %a : vector<16xf32> to vector<16xbf16>
+vector.transfer_write %b, %y[%i] : vector<16xbf16>, memref<16xbf16, #hivm.address_space<ub>>
+}"""
+    assert du._narrow_stores(fn) == ((0, 1), )
+    assert not du._narrow_stores(fn.replace("%y[%i]", "%y[%j]"))
+    assert not du._narrow_stores(fn.replace("%b, %y", "%other, %y"))
+    assert not du._narrow_stores(fn + "\ntest.read %x")
+    assert not du._narrow_stores(fn.replace("%a =", "scf.if %c {\n%a ="))
+
+
+def test_paired_dma_only_reuses_equal_banks_at_last_read_under_pressure():
+    source = {**OFF, a.STAGES: 2}
+    body = f"""
+scf.for %i = %lo to %hi step %one {{
+  %a = memref.alloc() : {UB}
+  annotation.mark %a {{hivm.multi_buffer = 2 : i32}} : {UB}
+  hivm.hir.load ins(%gm : memref<16xf32>) outs(%a : {UB})
+  %b = memref.alloc() : {UB}
+  annotation.mark %b {{hivm.multi_buffer = 2 : i32}} : {UB}
+  func.call @vf(%a, %b) {{hivm.vector_function}} : ({UB}, {UB}) -> ()
+  hivm.hir.store ins(%b : {UB}) outs(%out : memref<16xf32>)
+}}
+}}
+func.func @vf(%x: {UB}, %y: {UB}) {{
+%v = vector.transfer_read %x[%i], %zero : {UB}, vector<16xf32>
+vector.transfer_write %v, %y[%i] : vector<16xf32>, {UB}
+"""
+    record = failure(body, source)
+    ir = record.preplan.replace("@kernel() {", '@kernel() attributes {mix_mode = "aiv"} {')
+    record = replace(record, preplan=ir)
+    assert Baselines([record]).forecast(source).peak == 128
+    assert Baselines([replace(record, capacity=512)]).forecast(source).peak == 256
+    assert Baselines([replace(record, capacity=96)]).forecast(OFF).peak == 64
+    assert Baselines([replace(record, capacity=128)]).forecast(OFF).peak == 128
+    unmarked = "\n".join(line for line in ir.splitlines() if "annotation.mark" not in line)
+    single = replace(record, preplan=unmarked, options=OFF, capacity=512)
+    assert Baselines([single]).forecast(OFF).peak == 128
+    assert Baselines([single]).forecast(source).peak == 256
+    pressure = replace(single, capacity=96)
+    assert Baselines([pressure]).forecast(OFF).peak == 64
+    # The unmarked single-slot evidence cannot prove a rotating pair.
+    assert Baselines([pressure]).forecast(source).peak == 256
+    for changed in (unmarked.replace("%y[%i]",
+                                     "%y[%j]"), unmarked.replace("hivm.hir.store", "test.read %a\n  hivm.hir.store")):
+        assert Baselines([replace(pressure, preplan=changed)]).forecast(OFF).peak == 128
+    for changed in (ir.replace("%y[%i]", "%y[%j]"), ir.replace("hivm.hir.store", "test.read %a\n  hivm.hir.store"),
+                    ir.replace("func.call", "annotation.mark %a {memory_unique}\n  func.call")):
+        assert Baselines([replace(record, preplan=changed)]).forecast(source).peak == 256
 
 
 def test_pressure_reuses_only_disjoint_dma_lifetimes():
@@ -808,3 +946,187 @@ def test_static_rebind_resets_only_the_dynamic_load_bank():
         result = model.forecast(options, explain=True)
         item = next(e for e in result.trace[1]["objects"] if e.entry_id == "%input")
         assert item.fixed_count == expected
+
+
+def test_rotating_exchanges_require_complete_unprotected_single_banks():
+    base = Baselines([_subblock_record()]).models[0]
+    scope = base.scopes[-1]
+    entries = tuple(replace(e, origin="observed") for e in scope.entries)
+    assert base._rotating_exchanges(scope, entries) == {"%x": "%x", "%y": "%x"}
+    for change in (dict(fixed_count=2), dict(alias_group="busy"), dict(origin="dma"), dict(size_bytes=64)):
+        modified = tuple(replace(e, **change) if e.entry_id == "%y" else e for e in entries)
+        assert not base._rotating_exchanges(scope, modified)
+    scope.access["%y"].protected = True
+    assert not base._rotating_exchanges(scope, entries)
+
+
+def test_static_preload_requires_paired_loop_slots_and_reports_cube_first():
+    exchange = "scf.for %i = %lo to %hi step %step {\n" + _exchange() + "test.read %x, %y\n}\n"
+    local = MODULE.replace("@kernel()", "@kernel_mix_aic()") + exchange
+    local += "\n}\nfunc.func @kernel_mix_aiv() {\n" + exchange + "\n}\n}"
+    options = {**OFF, a.PRELOAD: True}
+    base = replace(failure(), preplan=local)
+    model = Baselines([base])
+    assert model.forecast(OFF).peak == 128
+    forecast = model.forecast(options, explain=True)
+    assert forecast.peak == 256 and forecast.reason == "preload_exchange_overflow"
+    assert [e.fixed_count for e in forecast.trace[0]["objects"]] == [2, 2]
+    mismatched = replace(base, preplan=local.replace("coupled_buffer<1>", "coupled_buffer<2>", 1))
+    assert Baselines([mismatched]).forecast(options).peak == 128
+
+
+def test_nested_update_must_forward_the_same_slot_without_stale_reads():
+    lines = [
+        "%a = memref.alloc()", "%out = scf.for %i = %x to %y step %s iter_args(%b = %a) -> (memref<8xf32>) {",
+        "%inner = scf.for %j = %x to %y step %s iter_args(%c = %b) -> (memref<8xf32>) {", "%d = memref.alloc()",
+        "func.call @vf(%c, %d)", "scf.yield %d", "}", "scf.yield %inner", "}", "test.use %out"
+    ]
+
+    def valid(body):
+        return preplan._nested_forward(body, [(1, 8), (2, 6)], {"%a": (0, ), "%d": (3, )},
+                                       {"%a": [1, 2, 4, 7, 9], "%d": [4, 5]}, 4, "%a", "%d")
+
+    assert valid(lines)
+    for i, replacement in [(5, "scf.yield %c"), (7, "scf.yield %b"), (9, "test.use %a"), (3, "test.read %c")]:
+        assert not valid(lines[:i] + [replacement] + lines[i + 1:])
+
+
+def test_static_exchange_requires_explicit_vf_pair_and_unique_last_use():
+    base = Baselines([_subblock_record()]).models[0]
+    scope = base.scopes[-1]
+    scope.cross_groups = []
+    pair = tuple(replace(e, alias_group=None) for e in scope.entries if e.entry_id in ("%x", "%y"))
+    source, output = scope.access["%x"], scope.access["%y"]
+    source.uses, source.vf = {2}, [(2, "read")]
+    output.coupled, output.uses, output.vf = "", {2, 3}, [(2, "write")]
+    assert scope._consume_exchange(pair) == pair
+    source.vf_targets.add((2, "%y"))
+    assert all(x.alias_group == "%y" for x in scope._consume_exchange(pair))
+    source.uses.add(3)
+    assert scope._consume_exchange(pair) == pair
+
+
+def test_guarded_exchange_is_not_a_rotating_bank():
+    fill = f"""init(%x: {UB}) {{
+    %zero = arith.constant dense<0.0> : vector<16xf32>
+    %v = memref.subview %x[0] [16] [1] : {UB} to {UB}
+    vector.transfer_write %zero, %v[%i] : vector<16xf32>, {UB}
+    return
+    }}"""
+    assert du._constant_fill(fill)
+    assert not du._constant_fill(fill.replace("return", "test.escape %v"))
+    body = f"""kernel() {{
+    scf.for %i = %lo to %hi step %s {{
+      %t = memref.alloc() : {UB}
+      annotation.mark %t {{hivm.tightly_coupled_buffer = #hivm.tightly_coupled_buffer<2>}} : {UB}
+      %a = memref.alloc() {{alignment = 64 : i64}} : {UB}
+      func.call @init(%a) {{hivm.vector_function}} : ({UB}) -> ()
+      %selected = arith.select %flag, %t, %a : {UB}
+      test.read %selected
+    }}
+    }}"""
+
+    def scope(fn):
+        return du._Scope(fn, SimpleNamespace(mixed=True, coupled={"2"}, locations={}), {}, 32, {}, fills={"init"})
+
+    result = scope(body)
+    assert not result.ambiguous_groups and not result.banks and not result.cross_groups
+    assert result.cross == {"%t"} and len(result.entries) == 2
+    assert scope(body.replace("@init", "@unproven")).ambiguous_groups
+    assert scope(body.replace("test.read %selected", "test.read %a")).ambiguous_groups
+
+
+def test_forward_contiguous_narrowing_rejects_stride_and_late_reads():
+    fn = """vf(%x: memref<2x16xf32, #hivm.address_space<ub>>, %y: memref<2x16xf16, #hivm.address_space<ub>>) {
+    %lo = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %rows = arith.constant 2 : index
+    %cols = arith.constant 16 : index
+    %step = arith.constant 8 : index
+    scf.for %i = %lo to %rows step %one {
+      scf.for %j = %lo to %cols step %step {
+        %a = memref.subview %x[%i, %j] [1, 8] [1, 1]
+        %b = memref.subview %y[%i, %j] [1, 8] [1, 1]
+        %r = vector.transfer_read %a[%lo, %lo], %pad {in_bounds = [true, true]} : vector<1x8xf32>
+        %t = arith.truncf %r : vector<1x8xf32> to vector<1x8xf16>
+        vector.transfer_write %t, %b[%lo, %lo] {in_bounds = [true, true]} : vector<1x8xf16>
+      }
+    }
+    }"""
+    assert du._narrow_stores(fn) == ((0, 1), )
+    for old, new in [("%y[%i, %j]", "%y[%j, %i]"), ("[1, 1]", "[2, 1]"), ("step %step", "step %one"),
+                     ("transfer_write %t", "transfer_write %unrelated"), ("true, true", "false, true")]:
+        assert not du._narrow_stores(fn.replace(old, new))
+    assert not du._narrow_stores(fn + "\ntest.use %a")
+
+
+def test_branch_accumulator_requires_a_direct_yield_on_every_path():
+    lines = [
+        "%a = memref.alloc()", "%r = scf.for %i = %lo to %hi step %s iter_args(%v = %a) -> (memref<8xf32>) {",
+        "%s = scf.if %cond -> (memref<8xf32>) {", "%b = memref.alloc()", "func.call @vf(%v, %b)", "scf.yield %b",
+        "} else {", "%c = memref.alloc()", "func.call @vf(%v, %c)", "scf.yield %c", "}", "scf.yield %s", "}"
+    ]
+
+    def check(body):
+        return preplan._branch_accumulator(body, [(1, 12)], {"%a": (0, ), "%b": (3, ), "%c": (7, )}, "%a", [(4, "%b"),
+                                                                                                            (8, "%c")])
+
+    assert check(lines)
+    for i, text in [(9, "scf.yield %v"), (11, "scf.yield %a"), (8, "func.call @vf(%other, %c)")]:
+        assert not check(lines[:i] + [text] + lines[i + 1:])
+
+
+def test_equal_width_vf_overwrite_still_requires_same_lane():
+    fn = """vf(%x: memref<4xi32>, %y: memref<4xf32>) {
+    %r = vector.transfer_read %x[%i], %pad : memref<4xi32>, vector<4xi32>
+    %t = arith.sitofp %r : vector<4xi32> to vector<4xf32>
+    vector.transfer_write %t, %y[%i] : vector<4xf32>, memref<4xf32>
+    }"""
+    assert preplan._vf_reuse_pairs(fn) == ((0, 1), )
+    assert not preplan._vf_reuse_pairs(fn.replace("%y[%i]", "%y[%j]"))
+    assert not preplan._vf_reuse_pairs(fn.replace("4xf32", "4xf16"))
+
+
+def test_forwarded_while_requires_unique_intermediate_result():
+
+    def loop(result, init, arg, dst):
+        return [
+            f"{result}:1 = scf.while ({arg} = {init}) : ({UB}) -> ({UB}) {{", f"scf.condition(%cond) {arg} : {UB}",
+            "} do {", f"^bb0({arg}: {UB}):", f"{dst} = memref.alloc() : {UB}",
+            f"func.call @vf({arg}, {dst}) {{hivm.vector_function}}", f"scf.yield {dst} : {UB}", "}"
+        ]
+
+    lines = ["%a = memref.alloc()"] + loop("%r", "%a", "%x", "%b") + loop("%s", "%r#0", "%y", "%c")
+
+    def valid(body):
+        return preplan._forwarded_updates(body, [(1, 8), (9, 16)], {"%a": (0, ), "%b": (5, ), "%c": (13, )},
+                                          {"%a": [1, 6, 9, 14], "%b": [6, 7], "%c": [14, 15]}, "%a", [(6, "%b"),
+                                                                                                      (14, "%c")])
+
+    assert valid(lines)
+    assert not valid(lines + ["test.escape %r#0"])
+    assert not valid(lines[:9] + [lines[9].replace("%r#0", "%other")] + lines[10:])
+
+
+def test_cross_id_permutation_requires_complete_geometry():
+
+    def layout(sizes):
+        return SimpleNamespace(cross={str(i): du._Bank(2, n, 32, str(i), None, 1, n) for i, n in enumerate(sizes)})
+
+    scope = SimpleNamespace(cross={"a", "b"}, entries=[], access={})
+    for i, (name, size) in enumerate(zip(("a", "b"), (64, 128))):
+        scope.access[name] = preplan.Access(i, coupled=str(i))
+        scope.entries.append(
+            SimpleNamespace(entry_id=name, size_bytes=size, alignment_bytes=32, fixed_count=1, alias_group=None))
+    schedule = object.__new__(du._Schedule)
+    schedule.replaced, schedule.extra = set(), []
+    schedule._cross(scope, layout([64, 128]), layout([128, 64]))
+    assert not schedule.replaced and not schedule.extra
+    with pytest.raises(du.UnsupportedModelError, match="alternate_lineage_conflict"):
+        schedule._cross(scope, layout([64, 128]), layout([128, 128]))
+
+
+def test_resident_exchanges_cannot_credit_an_absent_product():
+    products = [SimpleNamespace(start=i, end=i + 1, size=n) for i, n in enumerate((32, 64, 64))]
+    assert du._live_bytes(products, exclude_largest=True) == 64
+    assert du._live_bytes(products, exclude_largest=True, resident=du.Counter({64: 2})) == 32
